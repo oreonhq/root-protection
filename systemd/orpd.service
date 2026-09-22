@@ -1,0 +1,14 @@
+[Unit]
+Description=root-protection critical-path watcher
+After=local-fs.target
+ConditionPathExists=/etc/root-protection/config.toml
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/orpd
+Restart=on-failure
+RestartSec=10
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

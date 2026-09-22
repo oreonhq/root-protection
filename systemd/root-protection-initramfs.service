@@ -1,0 +1,13 @@
+[Unit]
+Description=root-protection: one-time initramfs regeneration for snapshot-overlay dracut module
+ConditionPathExists=!/var/lib/root-protection/.initramfs-regen
+After=local-fs.target
+Wants=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/root-protection/regen-initramfs
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,7 @@
+[Unit]
+Description=root-protection disk health check
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/root-protection health

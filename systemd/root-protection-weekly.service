@@ -1,0 +1,9 @@
+[Unit]
+Description=root-protection weekly system snapshot
+Requires=local-fs.target
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/root-protection snapshot-weekly
+Nice=10
