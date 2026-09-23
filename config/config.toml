@@ -1,0 +1,39 @@
+
+[general]
+enabled = false
+snapshot_dir = "/var/lib/root-protection/snaps"
+backup_dir = "/var/lib/root-protection/backups"
+boot_sync = true
+boot_snapshot = false
+
+[retention]
+number_limit = 10
+number_limit_important = 5
+timeline_limit_daily = 7
+timeline_limit_weekly = 2
+timeline_limit_monthly = 1
+dnf_limit = 8
+empty_pre_post_cleanup = true
+
+[health]
+warn_data_percent = 70
+crit_data_percent = 85
+refuse_create_on_crit = true
+wall_on_crit = true
+
+[guard]
+enabled = true
+interactive_only = true
+require_confirm = true
+allow_force_env = true
+log_path = "/var/log/root-protection/guard.log"
+protected_paths = ["/", "/bin", "/boot", "/boot/efi", "/etc", "/home", "/lib", "/lib64", "/opt", "/root", "/sbin", "/srv", "/usr", "/var", "/usr/bin", "/usr/sbin", "/usr/lib", "/usr/lib64", "/usr/libexec", "/usr/share", "/dev", "/proc", "/run", "/sys"]
+
+[dnf]
+pre_post_snapshots = true
+sync_boot_after = true
+
+[watch]
+enabled = false
+rate_limit_sec = 300
+paths = ["/boot", "/etc", "/usr/lib", "/usr/bin"]
