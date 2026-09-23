@@ -1,0 +1,161 @@
+#!/bin/bash
+
+RP_BLS=/boot/root-protection/bls
+STATE=/var/lib/root-protection
+
+echo "### BEGIN /etc/grub.d/42_root-protection ###"
+trap 'echo "### END /etc/grub.d/42_root-protection ###"' EXIT
+
+[ -d "$RP_BLS" ] || exit 0
+shopt -s nullglob
+confs=("$RP_BLS"/rp-snap-*.conf)
+[ ${#confs[@]} -gt 0 ] || exit 0
+
+have_lib=0
+for lib in "${pkgdatadir:-}/grub-mkconfig_lib" /usr/share/grub/grub-mkconfig_lib /usr/share/grub2/grub-mkconfig_lib; do
+  if [ -f "$lib" ]; then
+    # shellcheck disable=SC1090
+    . "$lib"
+    have_lib=1
+    break
+  fi
+done
+
+trim() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
+}
+
+quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+relpath() {
+  local p="$1" r=""
+  if [ "$have_lib" = 1 ]; then
+    r=$(make_system_path_relative_to_its_root "$p" 2>/dev/null) || r=""
+  fi
+  if [ -z "$r" ]; then
+    if command -v grub2-mkrelpath >/dev/null 2>&1; then
+      r=$(grub2-mkrelpath "$p" 2>/dev/null) || r=""
+    elif command -v grub-mkrelpath >/dev/null 2>&1; then
+      r=$(grub-mkrelpath "$p" 2>/dev/null) || r=""
+    fi
+  fi
+  if [ -z "$r" ]; then
+    if mountpoint -q /boot 2>/dev/null; then r="${p#/boot}"; else r="$p"; fi
+  fi
+  printf '%s' "$r"
+}
+
+boot_prep=""
+if [ "$have_lib" = 1 ]; then
+  boot_dev="${GRUB_DEVICE_BOOT:-}"
+  [ -n "$boot_dev" ] || boot_dev=$("$grub_probe" --target=device /boot 2>/dev/null | head -n 1) || boot_dev=""
+  if [ -n "$boot_dev" ]; then
+    boot_prep=$(prepare_grub_to_access_device "$boot_dev" 2>/dev/null) || boot_prep=""
+  fi
+fi
+
+store=""
+[ -r "$STATE/store-path" ] && store=$(tr -d '[:space:]' <"$STATE/store-path")
+[ -n "$store" ] || store=/var/lib/root-protection/snaps
+
+boot_kernels() {
+  local k
+  for k in /boot/vmlinuz-*; do
+    case "$k" in *rescue*|*.hmac) continue ;; esac
+    [ -f "$k" ] && echo "${k#/boot/vmlinuz-}"
+  done | sort -rV
+}
+
+early_initrds() {
+  local f
+  for f in ${GRUB_EARLY_INITRD_LINUX_STOCK:-intel-uc.img intel-ucode.img amd-uc.img amd-ucode.img early_ucode.cpio microcode.cpio} ${GRUB_EARLY_INITRD_LINUX_CUSTOM:-}; do
+    if [ -f "/boot/$f" ]; then printf ' %s' "$(relpath "/boot/$f")"; fi
+  done
+}
+early="$(early_initrds)"
+
+printed_header=0
+for name in $(printf '%s\n' "${confs[@]##*/}" | sort -rV); do
+  conf="$RP_BLS/$name"
+  title="" linux_img="" options="" initrds=()
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
+    case "$line" in
+      title[[:space:]]*) title=${line#title} ;;
+      linux[[:space:]]*) linux_img=${line#linux} ;;
+      initrd[[:space:]]*) initrds+=("${line#initrd}") ;;
+      options[[:space:]]*) options=${line#options} ;;
+    esac
+  done <"$conf"
+  title=$(trim "$title"); linux_img=$(trim "$linux_img"); options=$(trim "$options")
+  [ -n "$title" ] && [ -n "$linux_img" ] || continue
+
+  snap="" sstore="$store"
+  set -f
+  for tok in $options; do
+    case "$tok" in rp.snap=*) snap=${tok#rp.snap=} ;; rp.store=*) sstore=${tok#rp.store=} ;; esac
+  done
+  set +f
+  case "$snap" in ''|*[!0-9]*) continue ;; esac
+  [ -d "$sstore/$snap/fs" ] || continue
+
+  kimg="/boot/${linux_img##*/}"
+  kinitrds=()
+  set -f
+  for i in "${initrds[@]}"; do
+    for f in $i; do
+      case "$f" in
+        \$*) kinitrds+=("$f") ;;
+        *) if [ -f "/boot/${f##*/}" ]; then kinitrds+=("/boot/${f##*/}"); fi ;;
+      esac
+    done
+  done
+  set +f
+
+  if [ ! -f "$kimg" ]; then
+    kimg="" kinitrds=()
+    for k in $(boot_kernels); do
+      if [ -d "$sstore/$snap/fs/usr/lib/modules/$k" ] || [ -d "$sstore/$snap/fs/lib/modules/$k" ]; then
+        kimg="/boot/vmlinuz-$k"; break
+      fi
+    done
+    if [ -z "$kimg" ]; then
+      k=$(boot_kernels | head -n 1)
+      if [ -n "$k" ]; then kimg="/boot/vmlinuz-$k"; fi
+    fi
+    [ -n "$kimg" ] || continue
+    k=${kimg#/boot/vmlinuz-}
+    if [ -f "/boot/initramfs-$k.img" ]; then kinitrds=("/boot/initramfs-$k.img")
+    elif [ -f "/boot/initrd.img-$k" ]; then kinitrds=("/boot/initrd.img-$k"); fi
+    title="$title ($k)"
+  fi
+
+  if [ "$printed_header" = 0 ]; then
+    echo "submenu 'root-protection snapshots' --id rp-snapshots {"
+    printed_header=1
+  fi
+  echo "  menuentry $(quote "$title") --class gnu-linux --class os --unrestricted --id $(quote "rp-snap-$snap") {"
+  echo "    load_video"
+  echo "    set gfxpayload=keep"
+  echo "    insmod gzio"
+  if [ -n "$boot_prep" ]; then
+    printf '%s\n' "$boot_prep" | sed 's/^/    /'
+  fi
+  echo "    linux $(relpath "$kimg") $options"
+  irel="$early"
+  for f in "${kinitrds[@]}"; do
+    case "$f" in \$*) irel="$irel $f" ;; *) irel="$irel $(relpath "$f")" ;; esac
+  done
+  if [ -n "$(trim "$irel")" ]; then echo "    initrd${irel}"; fi
+  echo "  }"
+done
+
+if [ "$printed_header" = 1 ]; then
+  echo "}"
+fi
+exit 0

@@ -1,0 +1,89 @@
+#!/bin/bash
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+set -u
+INIT_ARGS=("$@")
+
+msg() { echo "root-protection: $*" >/dev/console 2>/dev/null || echo "root-protection: $*" >&2; }
+live_init() {
+  msg "$* - booting the live system instead"
+  exec /sbin/init "${INIT_ARGS[@]}"
+  exec /lib/systemd/systemd "${INIT_ARGS[@]}"
+}
+
+if grep -qs ' / overlay ' /proc/self/mountinfo 2>/dev/null \
+   && grep -qs 'upperdir=/run/root-protection' /proc/self/mountinfo 2>/dev/null; then
+  exec /sbin/init "${INIT_ARGS[@]}"
+  exec /lib/systemd/systemd "${INIT_ARGS[@]}"
+fi
+
+mountpoint -q /proc 2>/dev/null || mount -t proc proc /proc 2>/dev/null
+mountpoint -q /sys 2>/dev/null || mount -t sysfs sysfs /sys 2>/dev/null
+mountpoint -q /dev 2>/dev/null || mount -t devtmpfs devtmpfs /dev 2>/dev/null
+mountpoint -q /run 2>/dev/null || mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run 2>/dev/null
+
+SNAP=""
+STORE=""
+read -r cmdline </proc/cmdline 2>/dev/null || cmdline=""
+set -f
+for tok in $cmdline; do
+  case "$tok" in
+    rp.snap=*) SNAP=${tok#rp.snap=} ;;
+    root-protection.snap=*) SNAP=${tok#root-protection.snap=} ;;
+    rp.store=*) STORE=${tok#rp.store=} ;;
+  esac
+done
+set +f
+
+case "$SNAP" in
+  ''|*[!0-9]*) live_init "no valid rp.snap= on the kernel command line" ;;
+esac
+
+if [[ -z "$STORE" && -r /var/lib/root-protection/store-path ]]; then
+  STORE=$(tr -d '[:space:]' </var/lib/root-protection/store-path 2>/dev/null)
+fi
+STORE=${STORE:-/var/lib/root-protection/snaps}
+LOWER="${STORE}/${SNAP}/fs"
+
+[[ -d "$LOWER" ]] || live_init "snapshot tree ${LOWER} missing"
+[[ -e "$LOWER/sbin/init" || -L "$LOWER/sbin/init" ]] || live_init "snapshot #${SNAP} has no /sbin/init"
+
+if ! grep -qw overlay /proc/filesystems 2>/dev/null; then
+  modprobe overlay 2>/dev/null || modprobe -d "$LOWER" overlay 2>/dev/null || true
+fi
+grep -qw overlay /proc/filesystems 2>/dev/null || live_init "overlayfs not available"
+
+mount --make-rprivate / 2>/dev/null || true
+W=/run/root-protection-overlay
+mkdir -p "$W" || live_init "cannot create $W"
+mount -t tmpfs -o mode=0755,size=50% rp-overlay "$W" || live_init "cannot mount tmpfs on $W"
+mkdir -p "$W/upper" "$W/work" "$W/merged"
+if ! mount -t overlay rp-snap -o "lowerdir=${LOWER},upperdir=${W}/upper,workdir=${W}/work" "$W/merged"; then
+  umount "$W" 2>/dev/null
+  live_init "overlay mount of snapshot #${SNAP} failed"
+fi
+mkdir -p "$W/merged/oldroot" "$W/merged/proc" "$W/merged/sys" "$W/merged/dev" "$W/merged/run"
+echo "$SNAP" >"$W/snapshot" 2>/dev/null || true
+
+cd "$W/merged" || live_init "cannot enter overlay"
+if ! pivot_root . oldroot; then
+  cd /
+  umount "$W/merged" 2>/dev/null; umount "$W" 2>/dev/null
+  live_init "pivot_root into snapshot #${SNAP} failed"
+fi
+cd /
+
+for m in dev proc sys run; do
+  if ! mount --move "/oldroot/$m" "/$m" 2>/dev/null; then
+    case "$m" in
+      dev) mount -t devtmpfs devtmpfs /dev 2>/dev/null ;;
+      proc) mount -t proc proc /proc 2>/dev/null ;;
+      sys) mount -t sysfs sysfs /sys 2>/dev/null ;;
+      run) mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run 2>/dev/null ;;
+    esac
+  fi
+done
+umount -l /oldroot 2>/dev/null || true
+rmdir /oldroot 2>/dev/null || true
+
+msg "booting snapshot #${SNAP} (overlay, changes are discarded at reboot)"
+exec /sbin/init "${INIT_ARGS[@]}"

@@ -1,0 +1,32 @@
+#!/bin/bash
+set -u
+
+STAMP=/var/lib/root-protection/.initramfs-regen
+MODDIR=/usr/lib/dracut/modules.d/90root-protection
+
+[ -d "$MODDIR" ] || exit 0
+command -v dracut >/dev/null 2>&1 || exit 0
+
+if [ -r /run/systemd/container ] || [ -f /.dockerenv ]; then
+    exit 0
+fi
+if command -v systemd-detect-virt >/dev/null 2>&1; then
+    case "$(systemd-detect-virt --container 2>/dev/null)" in
+        ''|none) : ;;
+        *) exit 0 ;;
+    esac
+fi
+
+if [ -f "$STAMP" ]; then
+    exit 0
+fi
+
+mkdir -p "$(dirname "$STAMP")" 2>/dev/null || true
+
+if dracut --regenerate-all --force >/dev/null 2>&1; then
+    date -u +%FT%TZ > "$STAMP" 2>/dev/null || : > "$STAMP"
+    logger -t root-protection "regenerated all initramfs (90root-protection module included)" 2>/dev/null || true
+else
+    logger -t root-protection "initramfs regeneration failed; snapshot-overlay dracut module may be absent from current initramfs" 2>/dev/null || true
+    exit 0
+fi

@@ -1,0 +1,105 @@
+#!/bin/bash
+set -euo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+ENTRIES=/boot/loader/entries
+RP_BLS=/boot/root-protection/bls
+
+mkconfig_bin() {
+  if command -v grub2-mkconfig >/dev/null 2>&1; then echo grub2-mkconfig
+  elif command -v grub-mkconfig >/dev/null 2>&1; then echo grub-mkconfig
+  fi
+}
+
+is_stub() {
+  local f="$1"
+  [[ -f "$f" ]] || return 1
+  grep -q '^### BEGIN /etc/grub.d/' "$f" 2>/dev/null && return 1
+  grep -qE '^[[:space:]]*configfile' "$f" 2>/dev/null
+}
+
+resolve() {
+  readlink -f -- "$1" 2>/dev/null || echo "$1"
+}
+
+efi_cfg() {
+  local f id=""
+  if [[ -L /etc/grub2-efi.cfg || -f /etc/grub2-efi.cfg ]]; then
+    f=$(resolve /etc/grub2-efi.cfg)
+    if [[ "$f" == /boot/efi/* && -f "$f" ]] && ! is_stub "$f"; then echo "$f"; return 0; fi
+    return 0
+  fi
+  [[ -r /etc/os-release ]] && id=$(. /etc/os-release && echo "${ID:-}")
+  for f in "/boot/efi/EFI/${id}/grub.cfg"; do
+    if [[ -n "$id" && -f "$f" ]] && ! is_stub "$f"; then echo "$f"; return 0; fi
+  done
+  return 0
+}
+
+main_cfg() {
+  local f
+  if [[ -L /etc/grub2.cfg || -f /etc/grub2.cfg ]]; then
+    f=$(resolve /etc/grub2.cfg)
+    if [[ "$f" != /boot/efi/* ]]; then echo "$f"; return 0; fi
+  fi
+  if [[ -d /boot/grub2 ]]; then echo /boot/grub2/grub.cfg; return 0; fi
+  if [[ -d /boot/grub ]]; then echo /boot/grub/grub.cfg; return 0; fi
+  echo /boot/grub2/grub.cfg
+}
+
+targets() {
+  local efi="" main
+  if [[ -d /sys/firmware/efi ]]; then
+    efi=$(efi_cfg)
+    [[ -n "$efi" ]] && echo "$efi"
+  fi
+  main=$(main_cfg)
+  [[ "$main" == "$efi" ]] && return 0
+  is_stub "$main" && return 0
+  if [[ ! -d /sys/firmware/efi || -z "$efi" || -f "$main" ]]; then
+    echo "$main"
+  fi
+}
+
+relocate() {
+  local f n=0
+  [[ -d "$ENTRIES" ]] || { echo "relocated 0 snapshot entries"; return 0; }
+  mkdir -p "$RP_BLS"
+  shopt -s nullglob
+  for f in "$ENTRIES"/*.conf; do
+    if grep -qE 'rp\.snap=|root-protection\.snap=|overlay-init' "$f" 2>/dev/null; then
+      mv -f -- "$f" "$RP_BLS/$(basename "$f")"
+      n=$((n + 1))
+    fi
+  done
+  echo "relocated $n snapshot entries out of $ENTRIES"
+}
+
+mkconfig() {
+  local bin t rc=0
+  bin=$(mkconfig_bin)
+  if [[ -z "$bin" ]]; then
+    echo "grub2-mkconfig not found, grub.cfg not refreshed" >&2
+    return 0
+  fi
+  [[ -f /etc/grub.d/42_root-protection ]] && chmod 0755 /etc/grub.d/42_root-protection
+  while IFS= read -r t; do
+    [[ -n "$t" ]] || continue
+    mkdir -p "$(dirname "$t")"
+    if "$bin" -o "$t"; then
+      echo "grub config written: $t"
+    else
+      echo "grub config FAILED: $t" >&2
+      rc=1
+    fi
+  done < <(targets)
+  return "$rc"
+}
+
+case "${1:-all}" in
+  all) relocate; mkconfig ;;
+  mkconfig) mkconfig ;;
+  relocate) relocate ;;
+  target|targets) targets ;;
+  *) echo "usage: fix-grub-layout [all|mkconfig|relocate|target]" >&2; exit 2 ;;
+esac
