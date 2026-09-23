@@ -1,0 +1,2 @@
+pre_transaction:::enabled=host-only:/usr/libexec/root-protection/dnf-hook pre ${pid}
+post_transaction:::enabled=host-only:/usr/libexec/root-protection/dnf-hook post ${pid}

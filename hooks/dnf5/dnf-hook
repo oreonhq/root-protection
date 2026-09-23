@@ -1,0 +1,111 @@
+#!/bin/bash
+set -u
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+exec 1>&2 </dev/null
+
+STATE_DIR=/run/root-protection
+CONF=/etc/root-protection/config.toml
+BIN=/usr/bin/root-protection
+GET=/usr/libexec/root-protection/rp-conf-get.awk
+
+phase="${1:-}"
+dnf_pid="${2:-$PPID}"
+[[ "$dnf_pid" =~ ^[0-9]+$ ]] || dnf_pid=$PPID
+PRE_FILE="$STATE_DIR/dnf-pre-$dnf_pid"
+
+log() {
+  logger -t root-protection -- "$*" 2>/dev/null || true
+}
+say() {
+  echo "root-protection: $*" >&2
+  log "$*"
+}
+
+conf_get() {
+  local sec="$1" key="$2" def="${3:-}" v=""
+  if [[ -r "$GET" && -r "$CONF" ]]; then
+    v=$(awk -f "$GET" "$sec" "$key" "$CONF" 2>/dev/null) || v=""
+  fi
+  if [[ -n "$v" ]]; then echo "$v"; else echo "$def"; fi
+}
+
+is_true() {
+  case "${1,,}" in
+    true|1|yes|on) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+enabled() {
+  [[ -x "$BIN" && -f "$CONF" ]] || return 1
+  is_true "$(conf_get general enabled false)" || return 1
+  is_true "$(conf_get dnf pre_post_snapshots true)" || return 1
+  command -v rsync >/dev/null 2>&1 || { log "rsync missing, no dnf snapshot"; return 1; }
+  return 0
+}
+
+refuse_if_crit() {
+  local rc=0
+  "$BIN" health >/dev/null 2>&1 || rc=$?
+  if [[ "$rc" -eq 2 ]] && is_true "$(conf_get health refuse_create_on_crit true)"; then
+    say "snapshot disk critical, skipping dnf snapshot"
+    return 1
+  fi
+  return 0
+}
+
+create_snap() {
+  local out rc=0 num
+  out=$("$BIN" create "$@" --force --no-boot 2>&1) || rc=$?
+  num=$(printf '%s\n' "$out" | sed -n 's/^created snapshot #\([0-9][0-9]*\)$/\1/p' | tail -n 1)
+  if [[ "$rc" -ne 0 || -z "$num" ]]; then
+    say "snapshot failed (rc=$rc): $(printf '%s' "$out" | tail -n 3 | tr '\n' ' ')"
+    return 1
+  fi
+  echo "$num"
+}
+
+sync_boot() {
+  is_true "$(conf_get dnf sync_boot_after true)" || return 0
+  is_true "$(conf_get general boot_sync true)" || return 0
+  local out rc=0
+  out=$("$BIN" sync-boot 2>&1) || rc=$?
+  [[ "$rc" -eq 0 ]] || log "sync-boot failed (rc=$rc): $(printf '%s' "$out" | tail -n 3 | tr '\n' ' ')"
+}
+
+[[ "$(id -u)" -eq 0 ]] || exit 0
+
+case "$phase" in
+  pre)
+    enabled || exit 0
+    mkdir -p "$STATE_DIR" 2>/dev/null || true
+    find "$STATE_DIR" -maxdepth 1 -name 'dnf-pre-*' -mmin +1440 -delete 2>/dev/null || true
+    rm -f "$PRE_FILE"
+    refuse_if_crit || exit 0
+    num=$(create_snap -d "dnf pre" --type pre) || exit 0
+    echo "$num" >"$PRE_FILE" 2>/dev/null || true
+    say "pre-transaction snapshot #$num"
+    sync_boot
+    ;;
+  post)
+    pre=""
+    [[ -f "$PRE_FILE" ]] && pre=$(tr -dc '0-9' <"$PRE_FILE" 2>/dev/null)
+    rm -f "$PRE_FILE"
+    enabled || exit 0
+    refuse_if_crit || exit 0
+    if [[ -n "$pre" ]]; then
+      post=$(create_snap -d "dnf post" --type post --pre-number "$pre") || exit 0
+      say "post-transaction snapshot #$post (pre #$pre)"
+    else
+      post=$(create_snap -d "dnf post") || exit 0
+      say "post-transaction snapshot #$post"
+    fi
+    sync_boot
+    ;;
+  *)
+    echo "usage: dnf-hook pre|post [DNF_PID]" >&2
+    exit 2
+    ;;
+esac
+exit 0
