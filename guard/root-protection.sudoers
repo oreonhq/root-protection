@@ -1,0 +1,2 @@
+Defaults secure_path = /usr/libexec/root-protection/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Defaults env_keep += "RP_GUARD_FORCE"

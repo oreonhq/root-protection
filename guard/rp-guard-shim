@@ -1,0 +1,29 @@
+#!/bin/bash
+
+cmd=${0##*/}
+[[ "$cmd" == "rp-guard-shim" ]] && cmd="${1:-}" && shift 2>/dev/null || true
+
+self="$(readlink -f "$0" 2>/dev/null || echo "$0")"
+self_dir="${self%/*}"
+real=""
+for d in /usr/bin /bin /usr/sbin /sbin /usr/local/bin /usr/local/sbin; do
+  cand="$d/$cmd"
+  if [[ -x "$cand" ]]; then
+    rp="$(readlink -f "$cand" 2>/dev/null || echo "$cand")"
+    [[ "${rp%/*}" == "$self_dir" ]] && continue
+    real="$cand"; break
+  fi
+done
+
+checker=/usr/bin/root-protection
+if [[ -n "$cmd" && -x "$checker" ]]; then
+  if ! "$checker" guard-check --cmd "$cmd" -- "$@"; then
+    exit 1
+  fi
+fi
+
+if [[ -z "$real" ]]; then
+  echo "root-protection: cannot find real '$cmd' to run" >&2
+  exit 127
+fi
+exec "$real" "$@"
