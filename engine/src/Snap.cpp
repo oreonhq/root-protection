@@ -1,6 +1,7 @@
 #include "orp/Snap.hpp"
 #include "orp/Boot.hpp"
 #include "orp/Detect.hpp"
+#include "orp/FastSnap.hpp"
 #include "orp/Health.hpp"
 #include "orp/Json.hpp"
 #include "orp/Util.hpp"
@@ -21,7 +22,7 @@ namespace orp {
 EngineLock::EngineLock(const std::string& store) {
   ensureDir(store);
   std::string lock = store + "/.engine.lock";
-  fd_ = open(lock.c_str(), O_CREAT | O_RDWR, 0644);
+  fd_ = open(lock.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
   if (fd_ < 0) throw Error("cannot open engine lock");
   if (flock(fd_, LOCK_EX) != 0) {
     close(fd_);
@@ -91,10 +92,11 @@ static Json infoToJson(const SnapshotInfo& s) {
 }
 
 SnapshotInfo readInfo(const std::string& store, int id) {
-  auto j = Json::parse(readFile(snapInfoPath(store, id)));
-  auto s = infoFromJson(j);
-  s.path = snapFs(store, id);
-  return s;
+  auto p = snapInfoPath(store, id);
+  if (!isFile(p)) throw Error("snapshot #" + std::to_string(id) + " not found");
+  auto info = infoFromJson(Json::parse(readFile(p)));
+  info.id = id;
+  return info;
 }
 
 void writeInfo(const std::string& store, int id, const SnapshotInfo& info) {
@@ -127,42 +129,20 @@ int nextNumber(const std::string& store) {
   return nums.empty() ? 1 : nums.back() + 1;
 }
 
+static std::vector<std::string> buildExcludePatterns(const Config& cfg, const std::string& store) {
+  auto patterns = cfg.excludes;
+  patterns.push_back(store);
+  patterns.push_back(store + "/**");
+  patterns.push_back(kStateDir);
+  return patterns;
+}
+
 static std::string writeExcludeFile(const Config& cfg, const std::string& store) {
   std::ostringstream o;
-  for (auto& e : cfg.excludes) o << e << "\n";
-  o << store << "\n" << store << "/**\n";
-  o << kStateDir << "\n";
+  for (auto& e : buildExcludePatterns(cfg, store)) o << e << "\n";
   auto path = store + "/.rsync-excludes";
   atomicWrite(path, o.str());
   return path;
-}
-
-static int parseTransferred(const std::string& stats) {
-  for (auto& line : splitLines(stats)) {
-    auto low = line;
-    for (auto& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    if (low.find("number of regular files transferred") != std::string::npos ||
-        low.find("number of files transferred") != std::string::npos) {
-      std::istringstream ss(line);
-      std::string tok, last;
-      while (ss >> tok) {
-        std::string clean;
-        for (char c : tok) if (std::isdigit(static_cast<unsigned char>(c))) clean.push_back(c);
-        if (!clean.empty()) last = clean;
-      }
-      if (!last.empty()) return std::stoi(last);
-    }
-  }
-  return -1;
-}
-
-static int64_t dirSizeApprox(const std::string& path) {
-  if (!which("du")) return 0;
-  auto r = run({"du", "-sb", path}, false);
-  std::istringstream ss(r.out);
-  int64_t n = 0;
-  ss >> n;
-  return n;
 }
 
 static bool tryBtrfsSnapshot(const std::string& dest_fs) {
@@ -174,36 +154,44 @@ static bool tryBtrfsSnapshot(const std::string& dest_fs) {
   return rr.code == 0 && isDir(dest_fs);
 }
 
-static std::pair<std::string, int> createTreeHardlink(
+static void removeSnapDir(const std::string& store, int id) {
+  auto path = store + "/" + std::to_string(id);
+  if (!isDir(path)) return;
+  std::string engine;
+  try { engine = readInfo(store, id).engine; } catch (...) {}
+  if (engine == "btrfs" && which("btrfs")) {
+    run({"btrfs", "subvolume", "delete", snapFs(store, id)}, false);
+  }
+  std::error_code ec;
+  fs::remove_all(path, ec);
+}
+
+static FastSnapResult createTreeHardlink(
     const Config& cfg, const std::string& store, int number, int link_from) {
   std::string dest_root = store + "/" + std::to_string(number);
   std::string dest_fs = dest_root + "/fs";
   std::string partial = store + "/.partial-" + std::to_string(number);
   if (pathExists(partial)) fs::remove_all(partial);
   ensureDir(partial + "/fs");
-  auto excl = writeExcludeFile(cfg, store);
-  std::vector<std::string> cmd = {
-    "rsync", "-aAXH", "--numeric-ids", "--delete", "--one-file-system", "--info=stats2",
-    "--exclude-from=" + excl
-  };
+
+  std::string prev;
   if (link_from > 0) {
-    auto prev = snapFs(store, link_from);
-    if (isDir(prev)) cmd.push_back("--link-dest=" + prev);
+    auto p = snapFs(store, link_from);
+    if (isDir(p)) prev = p;
   }
-  cmd.push_back("/");
-  cmd.push_back(partial + "/fs/");
-  auto cp = run(cmd, false);
-  if (cp.code != 0 && cp.code != 24) {
+
+  ExcludeMatcher matcher(buildExcludePatterns(cfg, store));
+  FastSnapResult res;
+  try {
+    res = createHardlinkTree("/", partial + "/fs", prev, matcher);
+  } catch (...) {
     std::error_code ec;
     fs::remove_all(partial, ec);
-    auto err = trim(cp.err);
-    if (err.size() > 2000) err = "..." + err.substr(err.size() - 2000);
-    throw Error("rsync failed (" + std::to_string(cp.code) + "): " + err);
+    throw;
   }
-  int changed = parseTransferred(cp.out + "\n" + cp.err);
   fs::rename(partial, dest_root);
-  if (!isDir(dest_fs)) throw Error("snapshot tree missing after rsync");
-  return {dest_fs, changed};
+  if (!isDir(dest_fs)) throw Error("snapshot tree missing after creation");
+  return res;
 }
 
 int createSnapshot(Config& cfg, const std::string& reason,
@@ -229,6 +217,8 @@ int createSnapshot(Config& cfg, const std::string& reason,
 
   int number = 0;
   int changed = -1;
+  int64_t size_logical = 0;
+  int64_t size_unique = 0;
   std::string engine = "hardlink";
   {
     EngineLock lock(store);
@@ -240,23 +230,24 @@ int createSnapshot(Config& cfg, const std::string& reason,
 
     std::string dest_fs = snapFs(store, number);
     bool used_btrfs = false;
-    if (layout.btrfs && type == "single" && reason != "dnf") {
+    if (layout.btrfs) {
       std::string partial = store + "/.partial-" + std::to_string(number);
       if (pathExists(partial)) fs::remove_all(partial);
       ensureDir(store + "/" + std::to_string(number));
       if (tryBtrfsSnapshot(dest_fs)) {
         used_btrfs = true;
         engine = "btrfs";
-        changed = 0;
+        changed = -1;
       } else {
         if (pathExists(store + "/" + std::to_string(number)))
           fs::remove_all(store + "/" + std::to_string(number));
       }
     }
     if (!used_btrfs) {
-      auto [fs_path, ch] = createTreeHardlink(cfg, store, number, link_from);
-      (void)fs_path;
-      changed = ch;
+      auto res = createTreeHardlink(cfg, store, number, link_from);
+      changed = res.changed;
+      size_logical = res.size_logical;
+      size_unique = res.size_unique;
       engine = "hardlink";
     }
 
@@ -275,8 +266,8 @@ int createSnapshot(Config& cfg, const std::string& reason,
     info.important = important;
     info.changed = changed;
     info.pre = pre_number;
-    info.size_logical = dirSizeApprox(snapFs(store, number));
-    info.size_unique = 0;
+    info.size_logical = size_logical;
+    info.size_unique = size_unique;
     writeInfo(store, number, info);
   }
 
@@ -295,11 +286,10 @@ void deleteSnapshot(Config& cfg, int id, bool sync_boot) {
   }
   {
     EngineLock lock(store);
-    auto path = store + "/" + std::to_string(id);
-    if (isDir(path)) fs::remove_all(path);
+    removeSnapDir(store, id);
   }
   if (sync_boot && cfg.boot_sync) {
-    try { regenerateGrubConfig(); } catch (...) {}
+    try { refreshBootMenu(cfg); } catch (...) {}
   }
 }
 
@@ -415,7 +405,7 @@ std::vector<int> pruneSnapshots(Config& cfg) {
         if (by[n].pinned) continue;
         auto path = store + "/" + std::to_string(n);
         if (isDir(path)) {
-          fs::remove_all(path);
+          removeSnapDir(store, n);
           deleted.push_back(n);
           keep.erase(n);
         }
@@ -428,7 +418,7 @@ std::vector<int> pruneSnapshots(Config& cfg) {
     if (s.pinned) continue;
     auto path = store + "/" + std::to_string(s.id);
     if (isDir(path)) {
-      fs::remove_all(path);
+      removeSnapDir(store, s.id);
       deleted.push_back(s.id);
     }
     try { deleteEntryForSnapshot(cfg, s.id); } catch (...) {}
@@ -437,7 +427,7 @@ std::vector<int> pruneSnapshots(Config& cfg) {
     for (int n : deleted) {
       try { deleteEntryForSnapshot(cfg, n); } catch (...) {}
     }
-    try { regenerateGrubConfig(); } catch (...) {}
+    try { refreshBootMenu(cfg); } catch (...) {}
   }
   return deleted;
 }
