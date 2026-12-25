@@ -54,7 +54,7 @@ int main(int argc, char** argv) {
   std::string cmd = argv[1];
   try {
     if (cmd == "version" || cmd == "--version") {
-      std::cout << "root-protection 2.1.0\n";
+      std::cout << "root-protection 2.2.0\n";
       return 0;
     }
     if (cmd == "help" || cmd == "-h" || cmd == "--help") { usage(); return 0; }
