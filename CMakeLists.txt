@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(root-protection VERSION 2.1.0 LANGUAGES CXX)
+project(root-protection VERSION 2.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -16,12 +16,15 @@ add_library(orp_engine STATIC
   engine/src/Config.cpp
   engine/src/Detect.cpp
   engine/src/Health.cpp
+  engine/src/FastSnap.cpp
   engine/src/Snap.cpp
   engine/src/Backup.cpp
   engine/src/Boot.cpp
   engine/src/Guard.cpp
   engine/src/Service.cpp
 )
+find_package(Threads REQUIRED)
+target_link_libraries(orp_engine PUBLIC Threads::Threads)
 target_include_directories(orp_engine PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/engine/include
 )

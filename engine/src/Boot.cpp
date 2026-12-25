@@ -10,12 +10,17 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
 namespace orp {
 
+static const char* RP_DIR = "/boot/root-protection";
 static const char* RP_BLS = "/boot/root-protection/bls";
+static const char* RP_SNAP_CFG = "/boot/root-protection/snapshots.cfg";
+static const char* RP_BOOT_PREP = "/boot/root-protection/boot-prep.cfg";
+static const char* RP_RELPREFIX = "/boot/root-protection/relprefix";
 static const char* LIVE_ENTRIES = "/boot/loader/entries";
 static const char* ENTRY_MAP = "/var/lib/root-protection/boot-entries.json";
 static const char* OVERLAY_INIT = "/usr/libexec/root-protection/overlay-init";
@@ -52,6 +57,16 @@ static std::string entryTitle(int number, const std::string& description) {
   d = trim(d);
   if (!d.empty()) return "root-protection snap " + std::to_string(number) + " - " + d.substr(0, 40);
   return "root-protection snap " + std::to_string(number);
+}
+
+static std::string grubQuote(const std::string& s) {
+  std::string out = "'";
+  for (char c : s) {
+    if (c == '\'') out += "'\\''";
+    else out.push_back(c);
+  }
+  out += "'";
+  return out;
 }
 
 static BlsEntry parseBls(const std::string& path) {
@@ -198,10 +213,198 @@ static bool writeSnapBls(const Config& cfg, int number, const std::string& title
   return true;
 }
 
+static std::string bootRelPrefix() {
+  if (isFile(RP_RELPREFIX)) {
+    try {
+      auto s = trim(readFile(RP_RELPREFIX));
+      if (s == "/") return "";
+      return s;
+    } catch (...) {}
+  }
+  struct stat st_root{}, st_boot{};
+  if (stat("/", &st_root) == 0 && stat("/boot", &st_boot) == 0) {
+    if (st_root.st_dev != st_boot.st_dev) return "";
+  }
+  return "/boot";
+}
+
+static std::string bootRelPath(const std::string& boot_abs, const std::string& prefix) {
+  std::string tail = boot_abs;
+  if (tail.rfind("/boot/", 0) == 0) tail = tail.substr(5);
+  else if (tail == "/boot") tail = "/";
+  if (!tail.empty() && tail[0] != '/') tail = "/" + tail;
+  return prefix + tail;
+}
+
+static std::vector<std::string> bootKernels() {
+  std::vector<std::string> out;
+  if (!isDir("/boot")) return out;
+  for (auto& ent : fs::directory_iterator("/boot")) {
+    if (!ent.is_regular_file()) continue;
+    auto name = ent.path().filename().string();
+    if (name.rfind("vmlinuz-", 0) != 0) continue;
+    if (name.find("rescue") != std::string::npos || name.find(".hmac") != std::string::npos) continue;
+    out.push_back(name.substr(8));
+  }
+  std::sort(out.begin(), out.end(), [](const std::string& a, const std::string& b) {
+    return strverscmp(a.c_str(), b.c_str()) > 0;
+  });
+  return out;
+}
+
+void writeSnapshotsCfg(const Config& cfg) {
+  ensureDir(RP_DIR);
+  if (!isDir(RP_BLS)) {
+    std::error_code ec;
+    fs::remove(RP_SNAP_CFG, ec);
+    return;
+  }
+
+  std::vector<std::string> names;
+  for (auto& ent : fs::directory_iterator(RP_BLS)) {
+    if (!ent.is_regular_file()) continue;
+    auto n = ent.path().filename().string();
+    if (n.rfind("rp-snap-", 0) != 0 || n.size() < 14 || n.substr(n.size() - 5) != ".conf") continue;
+    names.push_back(n);
+  }
+  std::sort(names.begin(), names.end(), [](const std::string& a, const std::string& b) {
+    return strverscmp(a.c_str(), b.c_str()) > 0;
+  });
+
+  std::string prefix = bootRelPrefix();
+  std::string boot_prep;
+  if (isFile(RP_BOOT_PREP)) {
+    try { boot_prep = trim(readFile(RP_BOOT_PREP)); } catch (...) {}
+  }
+
+  std::string early;
+  for (const char* f : {"intel-uc.img", "intel-ucode.img", "amd-uc.img", "amd-ucode.img", "early_ucode.cpio", "microcode.cpio"}) {
+    std::string p = std::string("/boot/") + f;
+    if (isFile(p)) early += " " + bootRelPath(p, prefix);
+  }
+
+  auto default_store = cfg.storePath();
+  auto kernels = bootKernels();
+
+  std::ostringstream o;
+  bool printed_header = false;
+
+  for (const auto& name : names) {
+    auto e = parseBls(std::string(RP_BLS) + "/" + name);
+    if (e.title.empty() || e.linux_img.empty()) continue;
+
+    std::string snap, sstore = default_store;
+    {
+      std::istringstream ss(e.options);
+      std::string tok;
+      while (ss >> tok) {
+        if (tok.rfind("rp.snap=", 0) == 0) snap = tok.substr(8);
+        else if (tok.rfind("rp.store=", 0) == 0) sstore = tok.substr(9);
+      }
+    }
+    if (snap.empty()) continue;
+    bool digits = true;
+    for (char c : snap) if (!std::isdigit(static_cast<unsigned char>(c))) { digits = false; break; }
+    if (!digits) continue;
+    if (!isDir(sstore + "/" + snap + "/fs")) continue;
+
+    std::string title = e.title;
+    std::string kimg = "/boot/" + baseName(e.linux_img);
+    std::vector<std::string> kinitrds;
+    for (const auto& line : e.initrds) {
+      std::istringstream ss(line);
+      std::string f;
+      while (ss >> f) {
+        if (!f.empty() && f[0] == '$') kinitrds.push_back(f);
+        else {
+          std::string bp = "/boot/" + baseName(f);
+          if (isFile(bp)) kinitrds.push_back(bp);
+        }
+      }
+    }
+
+    if (!isFile(kimg)) {
+      kimg.clear();
+      kinitrds.clear();
+      for (const auto& k : kernels) {
+        if (isDir(sstore + "/" + snap + "/fs/usr/lib/modules/" + k) ||
+            isDir(sstore + "/" + snap + "/fs/lib/modules/" + k)) {
+          kimg = "/boot/vmlinuz-" + k;
+          break;
+        }
+      }
+      if (kimg.empty() && !kernels.empty()) kimg = "/boot/vmlinuz-" + kernels.front();
+      if (kimg.empty()) continue;
+      std::string k = kimg.substr(14);
+      if (isFile("/boot/initramfs-" + k + ".img")) kinitrds.push_back("/boot/initramfs-" + k + ".img");
+      else if (isFile("/boot/initrd.img-" + k)) kinitrds.push_back("/boot/initrd.img-" + k);
+      title += " (" + k + ")";
+    }
+
+    if (!printed_header) {
+      o << "submenu 'root-protection snapshots' --id rp-snapshots {\n";
+      printed_header = true;
+    }
+    o << "  menuentry " << grubQuote(title) << " --class gnu-linux --class os --unrestricted --id "
+      << grubQuote("rp-snap-" + snap) << " {\n";
+    o << "    load_video\n";
+    o << "    set gfxpayload=keep\n";
+    o << "    insmod gzio\n";
+    if (!boot_prep.empty()) {
+      for (const auto& bl : splitLines(boot_prep)) {
+        if (!bl.empty()) o << "    " << bl << "\n";
+      }
+    }
+    o << "    linux " << bootRelPath(kimg, prefix) << " " << e.options << "\n";
+    std::string irel = early;
+    for (const auto& f : kinitrds) {
+      if (!f.empty() && f[0] == '$') irel += " " + f;
+      else irel += " " + bootRelPath(f, prefix);
+    }
+    if (!trim(irel).empty()) o << "    initrd" << irel << "\n";
+    o << "  }\n";
+  }
+
+  if (printed_header) {
+    o << "}\n";
+    atomicWrite(RP_SNAP_CFG, o.str());
+  } else {
+    std::error_code ec;
+    fs::remove(RP_SNAP_CFG, ec);
+  }
+}
+
 static std::string fallbackGrubCfg() {
   if (isDir("/boot/grub2") || isFile("/boot/grub2/grub.cfg")) return "/boot/grub2/grub.cfg";
   if (isDir("/boot/grub")) return "/boot/grub/grub.cfg";
   return "/boot/grub2/grub.cfg";
+}
+
+static bool grubHasSourceHook() {
+  std::vector<std::string> candidates;
+  auto resolve = [](const std::string& p) -> std::string {
+    std::error_code ec;
+    auto c = fs::canonical(p, ec);
+    return ec ? p : c.string();
+  };
+  if (isDir("/sys/firmware/efi")) {
+    if (pathExists("/etc/grub2-efi.cfg")) candidates.push_back(resolve("/etc/grub2-efi.cfg"));
+  }
+  if (pathExists("/etc/grub2.cfg")) candidates.push_back(resolve("/etc/grub2.cfg"));
+  candidates.push_back("/boot/grub2/grub.cfg");
+  candidates.push_back("/boot/grub/grub.cfg");
+
+  for (const auto& c : candidates) {
+    if (!isFile(c)) continue;
+    try {
+      auto txt = readFile(c);
+      bool is_stub = (txt.find("### BEGIN /etc/grub.d/") == std::string::npos) &&
+                     (txt.find("configfile") != std::string::npos);
+      if (is_stub) continue;
+      return txt.find("root-protection/snapshots.cfg") != std::string::npos;
+    } catch (...) {}
+  }
+  return false;
 }
 
 void regenerateGrubConfig() {
@@ -215,6 +418,14 @@ void regenerateGrubConfig() {
   else if (which("grub-mkconfig")) r = run({"grub-mkconfig", "-o", isDir("/boot/grub") ? "/boot/grub/grub.cfg" : fallbackGrubCfg()}, false);
   else return;
   if (r.code != 0) throw Error("grub-mkconfig failed: " + trim(r.err));
+}
+
+void refreshBootMenu(const Config& cfg) {
+  writeSnapshotsCfg(cfg);
+  if (!grubHasSourceHook()) {
+    regenerateGrubConfig();
+    writeSnapshotsCfg(cfg);
+  }
 }
 
 static void removeEntryFiles(int id) {
@@ -251,7 +462,7 @@ static bool syncOne(const Config& cfg, int id, const std::string& description) {
 
 void syncEntryForSnapshot(const Config& cfg, int id, const std::string& description) {
   syncOne(cfg, id, description);
-  regenerateGrubConfig();
+  refreshBootMenu(cfg);
 }
 
 int syncAllBootEntries(const Config& cfg) {
@@ -290,7 +501,9 @@ int syncAllBootEntries(const Config& cfg) {
     if (syncOne(cfg, s.id, s.description)) dirty = true;
     if (is_new) ++added;
   }
-  if (dirty) regenerateGrubConfig();
+  if (dirty || !isFile(RP_SNAP_CFG) || !grubHasSourceHook()) {
+    refreshBootMenu(cfg);
+  }
   return added;
 }
 

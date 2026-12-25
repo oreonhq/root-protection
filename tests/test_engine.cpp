@@ -1,10 +1,15 @@
 #include "orp/Json.hpp"
 #include "orp/Config.hpp"
+#include "orp/FastSnap.hpp"
 #include "orp/Util.hpp"
 #include <cassert>
+#include <cstring>
 #include <iostream>
 #include <filesystem>
+#include <fstream>
 #include <cstdlib>
+#include <sys/stat.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
@@ -35,9 +40,6 @@ int main() {
   }
 
   {
-    auto dir = fs::temp_directory_path() / "orp-test-XXXXXX";
-    auto tmpl = dir.string();
-    std::string mutable_tmpl = tmpl;
     auto path = fs::temp_directory_path() / ("orp-cfg-" + std::to_string(getpid()) + ".toml");
     Config c;
     c.enabled = true;
@@ -51,6 +53,110 @@ int main() {
     CHECK(loaded.retention.number_limit == 3);
     CHECK(loaded.guard_enabled == false);
     fs::remove(path);
+  }
+
+  {
+    ExcludeMatcher m(defaultExcludes());
+    CHECK(!m.isExcluded("/dev", true));
+    CHECK(m.childrenExcluded("/dev"));
+    CHECK(m.isExcluded("/dev/null", false));
+    CHECK(m.isExcluded("/lost+found", true));
+    CHECK(m.isExcluded("/var/lib/root-protection/snaps", true));
+    CHECK(m.isExcluded("/var/lib/root-protection/snaps/1/fs", true));
+    CHECK(m.isExcluded("/home/alice/.cache", true));
+    CHECK(m.isExcluded("/home/alice/.cache/foo", false));
+    CHECK(!m.isExcluded("/home/alice/docs", true));
+    CHECK(!m.isExcluded("/etc/hosts", false));
+  }
+
+  {
+    auto base = fs::temp_directory_path() / ("orp-fastsnap-" + std::to_string(getpid()));
+    fs::remove_all(base);
+    auto src = base / "src";
+    auto snap1 = base / "snap1";
+    auto snap2 = base / "snap2";
+    auto snap3 = base / "snap3";
+
+    fs::create_directories(src / "etc");
+    fs::create_directories(src / "usr/bin");
+    fs::create_directories(src / "dev");
+    fs::create_directories(src / "lost+found");
+    fs::create_directories(src / "home/alice/.cache");
+    fs::create_directories(src / "home/alice/docs");
+
+    atomicWrite((src / "etc/hosts").string(), "127.0.0.1 localhost\n");
+    atomicWrite((src / "etc/secret").string(), "topsecret");
+    chmod((src / "etc/secret").c_str(), 0600);
+    atomicWrite((src / "usr/bin/app").string(), "binary-data-12345");
+    chmod((src / "usr/bin/app").c_str(), 0755);
+    CHECK(link((src / "usr/bin/app").c_str(), (src / "usr/bin/app-hl").c_str()) == 0);
+    CHECK(symlink("app", (src / "usr/bin/app-sym").c_str()) == 0);
+    CHECK(mkfifo((src / "etc/pipe").c_str(), 0644) == 0);
+    atomicWrite((src / "dev/null").string(), "excluded");
+    atomicWrite((src / "lost+found/junk").string(), "excluded");
+    atomicWrite((src / "home/alice/.cache/c").string(), "excluded");
+    atomicWrite((src / "home/alice/docs/note.txt").string(), "keep me");
+
+    bool xattr_supported = (setxattr((src / "etc/hosts").c_str(), "user.orp", "v1", 2, 0) == 0);
+
+    ExcludeMatcher matcher(defaultExcludes());
+
+    auto r1 = createHardlinkTree(src.string(), snap1.string(), "", matcher, 4);
+    CHECK(r1.changed == 4);
+    CHECK(r1.files_total == 5);
+    CHECK(r1.files_linked == 1);
+    CHECK(r1.symlinks_created == 1);
+    CHECK(r1.specials_created == 1);
+    CHECK(isDir((snap1 / "dev").string()));
+    CHECK(!pathExists((snap1 / "dev/null").string()));
+    CHECK(!pathExists((snap1 / "lost+found").string()));
+    CHECK(!pathExists((snap1 / "home/alice/.cache").string()));
+    CHECK(readFile((snap1 / "home/alice/docs/note.txt").string()) == "keep me");
+
+    struct stat st_src{}, st_s1{}, st_hl1{}, st_hl2{}, st_sec{};
+    CHECK(lstat((src / "etc/hosts").c_str(), &st_src) == 0);
+    CHECK(lstat((snap1 / "etc/hosts").c_str(), &st_s1) == 0);
+    CHECK(st_src.st_ino != st_s1.st_ino);
+    CHECK(lstat((snap1 / "usr/bin/app").c_str(), &st_hl1) == 0);
+    CHECK(lstat((snap1 / "usr/bin/app-hl").c_str(), &st_hl2) == 0);
+    CHECK(st_hl1.st_ino == st_hl2.st_ino);
+    CHECK((st_hl1.st_mode & 07777) == 0755);
+    CHECK(lstat((snap1 / "etc/secret").c_str(), &st_sec) == 0);
+    CHECK((st_sec.st_mode & 07777) == 0600);
+
+    if (xattr_supported) {
+      char buf[16]{};
+      ssize_t n = getxattr((snap1 / "etc/hosts").c_str(), "user.orp", buf, sizeof(buf));
+      CHECK(n == 2 && std::memcmp(buf, "v1", 2) == 0);
+    }
+
+    auto r2 = createHardlinkTree(src.string(), snap2.string(), snap1.string(), matcher, 4);
+    CHECK(r2.changed == 0);
+    CHECK(r2.size_unique == 0);
+    CHECK(r2.files_linked == r2.files_total);
+    struct stat st_s2{};
+    CHECK(lstat((snap2 / "etc/hosts").c_str(), &st_s2) == 0);
+    CHECK(st_s1.st_ino == st_s2.st_ino);
+
+    usleep(5000);
+    atomicWrite((src / "home/alice/docs/note.txt").string(), "updated content");
+    atomicWrite((src / "etc/newfile").string(), "brand new");
+    if (xattr_supported) {
+      CHECK(setxattr((src / "etc/hosts").c_str(), "user.orp", "v2", 2, 0) == 0);
+    }
+
+    auto r3 = createHardlinkTree(src.string(), snap3.string(), snap2.string(), matcher, 4);
+    CHECK(r3.changed == (xattr_supported ? 3 : 2));
+    CHECK(readFile((snap3 / "home/alice/docs/note.txt").string()) == "updated content");
+    CHECK(readFile((snap2 / "home/alice/docs/note.txt").string()) == "keep me");
+    CHECK(readFile((snap3 / "etc/newfile").string()) == "brand new");
+    if (xattr_supported) {
+      char buf2[16]{}, buf3[16]{};
+      CHECK(getxattr((snap2 / "etc/hosts").c_str(), "user.orp", buf2, sizeof(buf2)) == 2 && std::memcmp(buf2, "v1", 2) == 0);
+      CHECK(getxattr((snap3 / "etc/hosts").c_str(), "user.orp", buf3, sizeof(buf3)) == 2 && std::memcmp(buf3, "v2", 2) == 0);
+    }
+
+    fs::remove_all(base);
   }
 
   CHECK(trim("  x  ") == "x");
