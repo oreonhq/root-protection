@@ -26,7 +26,14 @@ class ExcludeMatcher {
 public:
   explicit ExcludeMatcher(const std::vector<std::string>& patterns);
 
+  struct Scope {
+    std::vector<uint32_t> rules;
+    std::vector<uint32_t> exact;
+  };
+
   bool isExcluded(const std::string& relPath, bool isDir) const;
+  bool isExcluded(const std::string& relPath, bool isDir, const Scope& scope) const;
+  Scope scopeForDir(const std::string& dirRelPath) const;
   bool childrenExcluded(const std::string& dirRelPath) const;
 
 private:
@@ -36,10 +43,19 @@ private:
     bool dir_only = false;
     bool has_glob = false;
     bool has_slash = false;
+    bool anywhere = false;
+    std::string prefix;
   };
   std::vector<Rule> rules_;
   std::vector<std::string> exact_paths_;
   std::vector<std::string> children_of_;
+};
+
+struct FastSnapOptions {
+  int num_threads = 0;
+  const std::atomic<bool>* cancel = nullptr;
+  pid_t watch_pid = 0;
+  bool low_priority = false;
 };
 
 FastSnapResult createHardlinkTree(
@@ -50,5 +66,12 @@ FastSnapResult createHardlinkTree(
     int num_threads = 0,
     const std::atomic<bool>* cancel = nullptr,
     pid_t watch_pid = 0);
+
+FastSnapResult createHardlinkTree(
+    const std::string& src_root,
+    const std::string& dst_root,
+    const std::string& prev_root,
+    const ExcludeMatcher& excludes,
+    const FastSnapOptions& opt);
 
 }

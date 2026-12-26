@@ -28,6 +28,7 @@ volatile sig_atomic_t g_snap_cancel = 0;
 
 constexpr off_t kCopyChunkBytes = 4 * 1024 * 1024;
 constexpr off_t kFadviseThreshold = 64 * 1024;
+constexpr off_t kLargeFileBytes = 16 * 1024 * 1024;
 
 void lowerWorkerPriority() {
   int cur = getpriority(PRIO_PROCESS, 0);
@@ -88,10 +89,6 @@ bool timesEqual(const struct timespec& a, const struct timespec& b) {
   return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec;
 }
 
-bool timeLessOrEqual(const struct timespec& a, const struct timespec& b) {
-  if (a.tv_sec != b.tv_sec) return a.tv_sec < b.tv_sec;
-  return a.tv_nsec <= b.tv_nsec;
-}
 
 void copyXattrsFd(int in_fd, int out_fd, std::vector<char>& list_buf, std::vector<char>& val_buf) {
   ssize_t list_len = flistxattr(in_fd, list_buf.data(), list_buf.size());
@@ -129,8 +126,55 @@ void copyXattrsFd(int in_fd, int out_fd, std::vector<char>& list_buf, std::vecto
   }
 }
 
+
+struct XattrEntry {
+  std::string name;
+  std::string value;
+};
+
+bool readXattrsFd(int fd, std::vector<XattrEntry>& out) {
+  out.clear();
+  ssize_t list_len = flistxattr(fd, nullptr, 0);
+  if (list_len < 0) return errno == ENOTSUP;
+  if (list_len == 0) return true;
+  std::vector<char> list(static_cast<size_t>(list_len));
+  list_len = flistxattr(fd, list.data(), list.size());
+  if (list_len < 0) return false;
+  const char* p = list.data();
+  const char* end = p + list_len;
+  while (p < end) {
+    size_t nlen = std::strlen(p);
+    if (nlen > 0) {
+      XattrEntry e;
+      e.name.assign(p, nlen);
+      ssize_t vlen = fgetxattr(fd, p, nullptr, 0);
+      if (vlen < 0) return false;
+      e.value.resize(static_cast<size_t>(vlen));
+      if (vlen > 0) {
+        vlen = fgetxattr(fd, p, e.value.data(), e.value.size());
+        if (vlen < 0) return false;
+        e.value.resize(static_cast<size_t>(vlen));
+      }
+      out.push_back(std::move(e));
+    }
+    p += nlen + 1;
+  }
+  std::sort(out.begin(), out.end(), [](const XattrEntry& a, const XattrEntry& b) { return a.name < b.name; });
+  return true;
+}
+
+bool xattrsEqualFd(int a, int b) {
+  std::vector<XattrEntry> xa, xb;
+  if (!readXattrsFd(a, xa) || !readXattrsFd(b, xb)) return false;
+  if (xa.size() != xb.size()) return false;
+  for (size_t i = 0; i < xa.size(); ++i) {
+    if (xa[i].name != xb[i].name || xa[i].value != xb[i].value) return false;
+  }
+  return true;
+}
+
 template <typename CancelFn>
-void copyFileContents(int in_fd, int out_fd, off_t size, std::vector<char>& io_buf, CancelFn&& is_cancelled) {
+void copyFileContents(int in_fd, int out_fd, off_t size, std::vector<char>& io_buf, bool low_priority, CancelFn&& is_cancelled) {
   if (size <= 0) return;
   if (size >= kFadviseThreshold) {
     posix_fadvise(in_fd, 0, 0, POSIX_FADV_SEQUENTIAL);
@@ -144,7 +188,7 @@ void copyFileContents(int in_fd, int out_fd, off_t size, std::vector<char>& io_b
       size_t chunk = static_cast<size_t>(std::min<off_t>(remaining, kCopyChunkBytes));
       ssize_t n = copy_file_range(in_fd, nullptr, out_fd, nullptr, chunk, 0);
       if (n > 0) {
-        if (size >= kCopyChunkBytes) {
+        if (low_priority && size >= kCopyChunkBytes) {
           sync_file_range(out_fd, written_total, n, SYNC_FILE_RANGE_WRITE);
         }
         written_total += n;
@@ -184,13 +228,14 @@ void copyFileContents(int in_fd, int out_fd, off_t size, std::vector<char>& io_b
       }
       off += w;
     }
-    if (size >= kCopyChunkBytes && (written_total / kCopyChunkBytes) != ((written_total + r) / kCopyChunkBytes)) {
+    if (low_priority && size >= kCopyChunkBytes && (written_total / kCopyChunkBytes) != ((written_total + r) / kCopyChunkBytes)) {
       sync_file_range(out_fd, 0, written_total + r, SYNC_FILE_RANGE_WRITE);
     }
     written_total += r;
     remaining -= r;
   }
-  if (size >= kFadviseThreshold) {
+  const off_t drop_after = low_priority ? kFadviseThreshold : kLargeFileBytes;
+  if (size >= drop_after) {
     posix_fadvise(in_fd, 0, 0, POSIX_FADV_DONTNEED);
     posix_fadvise(out_fd, 0, 0, POSIX_FADV_DONTNEED);
   }
@@ -213,6 +258,28 @@ void resetSnapCancel() {
 
 bool isSnapCancelled() {
   return g_snap_cancel != 0;
+}
+
+namespace {
+
+std::string literalDirPrefix(const std::string& pat) {
+  size_t g = pat.find_first_of("*?");
+  if (g == std::string::npos) return pat;
+  std::string lit = pat.substr(0, g);
+  auto slash = lit.rfind('/');
+  if (slash == std::string::npos) return "";
+  if (slash == 0) return "/";
+  return lit.substr(0, slash);
+}
+
+bool pathsRelated(const std::string& a, const std::string& b) {
+  if (a.empty() || a == "/" || b.empty() || b == "/") return true;
+  if (a == b) return true;
+  if (a.size() > b.size() && a.compare(0, b.size(), b) == 0 && a[b.size()] == '/') return true;
+  if (b.size() > a.size() && b.compare(0, a.size(), a) == 0 && b[a.size()] == '/') return true;
+  return false;
+}
+
 }
 
 ExcludeMatcher::ExcludeMatcher(const std::vector<std::string>& patterns) {
@@ -240,6 +307,13 @@ ExcludeMatcher::ExcludeMatcher(const std::vector<std::string>& patterns) {
     r.anchored = (!p.empty() && p[0] == '/');
     r.has_glob = hasGlobChar(p);
     r.has_slash = (p.find('/') != std::string::npos);
+    r.anywhere = !r.anchored && !r.has_slash;
+    if (r.anchored) {
+      r.prefix = literalDirPrefix(p);
+    } else if (!r.anywhere) {
+      r.prefix = literalDirPrefix("/" + p);
+      if (r.prefix.empty()) r.anywhere = true;
+    }
 
     if (r.anchored && !r.has_glob && !r.dir_only) {
       exact_paths_.push_back(p);
@@ -256,8 +330,25 @@ bool ExcludeMatcher::childrenExcluded(const std::string& dirRelPath) const {
   return false;
 }
 
+ExcludeMatcher::Scope ExcludeMatcher::scopeForDir(const std::string& dirRelPath) const {
+  Scope scope;
+  for (uint32_t i = 0; i < exact_paths_.size(); ++i) {
+    if (pathsRelated(dirRelPath, exact_paths_[i])) scope.exact.push_back(i);
+  }
+  for (uint32_t i = 0; i < rules_.size(); ++i) {
+    const Rule& r = rules_[i];
+    if (r.anywhere || pathsRelated(dirRelPath, r.prefix)) scope.rules.push_back(i);
+  }
+  return scope;
+}
+
 bool ExcludeMatcher::isExcluded(const std::string& relPath, bool isDir) const {
-  for (const auto& ex : exact_paths_) {
+  return isExcluded(relPath, isDir, scopeForDir(relPath));
+}
+
+bool ExcludeMatcher::isExcluded(const std::string& relPath, bool isDir, const Scope& scope) const {
+  for (uint32_t i : scope.exact) {
+    const auto& ex = exact_paths_[i];
     if (relPath == ex) return true;
     if (relPath.size() > ex.size() && relPath[ex.size()] == '/' &&
         relPath.compare(0, ex.size(), ex) == 0) {
@@ -269,7 +360,8 @@ bool ExcludeMatcher::isExcluded(const std::string& relPath, bool isDir) const {
   auto slash = relPath.rfind('/');
   if (slash != std::string::npos) base = relPath.c_str() + slash + 1;
 
-  for (const auto& r : rules_) {
+  for (uint32_t i : scope.rules) {
+    const auto& r = rules_[i];
     if (r.dir_only && !isDir) continue;
     if (r.anchored) {
       if (globMatchImpl(r.pattern.c_str(), relPath.c_str())) return true;
@@ -284,13 +376,31 @@ bool ExcludeMatcher::isExcluded(const std::string& relPath, bool isDir) const {
 }
 
 FastSnapResult createHardlinkTree(
-    const std::string& src_root_in,
-    const std::string& dst_root_in,
-    const std::string& prev_root_in,
+    const std::string& src_root,
+    const std::string& dst_root,
+    const std::string& prev_root,
     const ExcludeMatcher& excludes,
     int num_threads,
     const std::atomic<bool>* cancel,
     pid_t watch_pid) {
+  FastSnapOptions opt;
+  opt.num_threads = num_threads;
+  opt.cancel = cancel;
+  opt.watch_pid = watch_pid;
+  return createHardlinkTree(src_root, dst_root, prev_root, excludes, opt);
+}
+
+FastSnapResult createHardlinkTree(
+    const std::string& src_root_in,
+    const std::string& dst_root_in,
+    const std::string& prev_root_in,
+    const ExcludeMatcher& excludes,
+    const FastSnapOptions& opt) {
+  int num_threads = opt.num_threads;
+  const std::atomic<bool>* cancel = opt.cancel;
+  pid_t watch_pid = opt.watch_pid;
+  const bool low_priority = opt.low_priority;
+
   std::string src_root = stripTrailingSlashes(src_root_in);
   std::string dst_root = stripTrailingSlashes(dst_root_in);
   std::string prev_root = prev_root_in.empty() ? "" : stripTrailingSlashes(prev_root_in);
@@ -314,11 +424,11 @@ FastSnapResult createHardlinkTree(
 
   bool has_prev_root = !prev_root.empty() && isDir(prev_root);
   if (num_threads <= 0) {
-    if (has_prev_root) {
-      unsigned hw = std::thread::hardware_concurrency();
-      num_threads = static_cast<int>(std::clamp<unsigned>(hw ? hw : 4, 2, 4));
+    unsigned hw = std::thread::hardware_concurrency();
+    if (low_priority) {
+      num_threads = has_prev_root ? static_cast<int>(std::clamp<unsigned>(hw ? hw : 2, 2, 4)) : 2;
     } else {
-      num_threads = 2;
+      num_threads = static_cast<int>(std::clamp<unsigned>(hw ? hw : 4, 4, 8));
     }
   }
 
@@ -372,7 +482,7 @@ FastSnapResult createHardlinkTree(
   };
 
   auto worker = [&]() {
-    lowerWorkerPriority();
+    if (low_priority) lowerWorkerPriority();
 
     std::vector<char> io_buf(256 * 1024);
     std::vector<char> xattr_list(4096);
@@ -396,8 +506,8 @@ FastSnapResult createHardlinkTree(
           if (active_tasks.load(std::memory_order_acquire) == 0) return;
           continue;
         }
-        task = std::move(queue.front());
-        queue.pop_front();
+        task = std::move(queue.back());
+        queue.pop_back();
       }
 
       try {
@@ -451,6 +561,8 @@ FastSnapResult createHardlinkTree(
         int dir_fd = dirfd(d);
 
         std::vector<DirTask> subdirs;
+        ExcludeMatcher::Scope excl_scope = excludes.scopeForDir(task.rel);
+        std::string child_rel;
         struct dirent* ent = nullptr;
         int entry_count = 0;
         while (!aborted.load(std::memory_order_acquire) && (ent = readdir(d)) != nullptr) {
@@ -468,9 +580,11 @@ FastSnapResult createHardlinkTree(
             break;
           }
 
-          std::string child_rel = task.rel + "/" + name;
+          child_rel.assign(task.rel);
+          child_rel.push_back('/');
+          child_rel.append(name);
           bool is_dir = S_ISDIR(st.st_mode);
-          if (excludes.isExcluded(child_rel, is_dir)) continue;
+          if (excludes.isExcluded(child_rel, is_dir, excl_scope)) continue;
 
           if (is_dir) {
             if (mkdirat(dst_fd, name, 0700) != 0 && errno != EEXIST) {
@@ -503,7 +617,7 @@ FastSnapResult createHardlinkTree(
                   child_has_prev = true;
                 }
               }
-              subdirs.push_back({std::move(child_rel), child_has_prev});
+              subdirs.push_back({child_rel, child_has_prev});
             }
           } else if (S_ISREG(st.st_mode)) {
             files_total.fetch_add(1, std::memory_order_relaxed);
@@ -518,9 +632,16 @@ FastSnapResult createHardlinkTree(
                   st.st_mode == pst.st_mode &&
                   st.st_uid == pst.st_uid &&
                   st.st_gid == pst.st_gid &&
-                  timesEqual(st.st_mtim, pst.st_mtim) &&
-                  timeLessOrEqual(st.st_ctim, pst.st_ctim)) {
-                if (linkat(prev_fd, name, dst_fd, name, 0) == 0) {
+                  timesEqual(st.st_mtim, pst.st_mtim)) {
+                bool meta_ok = true;
+                if (!timesEqual(st.st_ctim, pst.st_ctim)) {
+                  int xa = openat(dir_fd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+                  int xb = openat(prev_fd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+                  meta_ok = xa >= 0 && xb >= 0 && xattrsEqualFd(xa, xb);
+                  if (xa >= 0) close(xa);
+                  if (xb >= 0) close(xb);
+                }
+                if (meta_ok && linkat(prev_fd, name, dst_fd, name, 0) == 0) {
                   linked = true;
                   files_linked.fetch_add(1, std::memory_order_relaxed);
                 }
@@ -557,7 +678,7 @@ FastSnapResult createHardlinkTree(
                 break;
               }
               try {
-                copyFileContents(in_fd, out_fd, st.st_size, io_buf, checkAbort);
+                copyFileContents(in_fd, out_fd, st.st_size, io_buf, low_priority, checkAbort);
                 fchown(out_fd, st.st_uid, st.st_gid);
                 fchmod(out_fd, st.st_mode & 07777);
                 copyXattrsFd(in_fd, out_fd, xattr_list, xattr_val);
