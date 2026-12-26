@@ -68,17 +68,18 @@ int main() {
     CHECK(m.isExcluded("/lost+found", true));
     CHECK(m.isExcluded("/var/lib/root-protection/snaps", true));
     CHECK(m.isExcluded("/var/lib/root-protection/snaps/1/fs", true));
-    CHECK(m.isExcluded("/home/alice/.cache", true));
-    CHECK(m.isExcluded("/home/alice/.cache/foo", false));
-    CHECK(!m.isExcluded("/home/alice/docs", true));
+    CHECK(!m.isExcluded("/home", true));
+    CHECK(m.childrenExcluded("/home"));
+    CHECK(m.isExcluded("/home/alice", true));
+    CHECK(!m.isExcluded("/root", true));
+    CHECK(m.childrenExcluded("/root"));
+    CHECK(m.isExcluded("/root/.bashrc", false));
     CHECK(!m.isExcluded("/etc/hosts", false));
     CHECK(m.isExcluded("/swapfile", false));
     CHECK(m.isExcluded("/var/log/journal/abc", false));
     CHECK(m.isExcluded("/var/lib/libvirt/images/vm.qcow2", false));
     CHECK(m.isExcluded("/var/lib/containers/overlay", true));
     CHECK(m.isExcluded("/var/lib/docker/overlay2", true));
-    CHECK(m.isExcluded("/home/alice/.local/share/Trash", true));
-    CHECK(m.isExcluded("/home/alice/.local/share/Trash/file", false));
   }
 
   {
@@ -114,16 +115,16 @@ int main() {
     ExcludeMatcher matcher(defaultExcludes());
 
     auto r1 = createHardlinkTree(src.string(), snap1.string(), "", matcher, 4);
-    CHECK(r1.changed == 4);
-    CHECK(r1.files_total == 5);
+    CHECK(r1.changed == 3);
+    CHECK(r1.files_total == 4);
     CHECK(r1.files_linked == 1);
     CHECK(r1.symlinks_created == 1);
     CHECK(r1.specials_created == 1);
     CHECK(isDir((snap1 / "dev").string()));
     CHECK(!pathExists((snap1 / "dev/null").string()));
     CHECK(!pathExists((snap1 / "lost+found").string()));
-    CHECK(!pathExists((snap1 / "home/alice/.cache").string()));
-    CHECK(readFile((snap1 / "home/alice/docs/note.txt").string()) == "keep me");
+    CHECK(isDir((snap1 / "home").string()));
+    CHECK(!pathExists((snap1 / "home/alice").string()));
 
     struct stat st_src{}, st_s1{}, st_hl1{}, st_hl2{}, st_sec{};
     CHECK(lstat((src / "etc/hosts").c_str(), &st_src) == 0);
@@ -151,16 +152,14 @@ int main() {
     CHECK(st_s1.st_ino == st_s2.st_ino);
 
     usleep(5000);
-    atomicWrite((src / "home/alice/docs/note.txt").string(), "updated content");
+    atomicWrite((src / "etc/hosts").string(), "127.0.0.1 localhost\n# changed\n");
     atomicWrite((src / "etc/newfile").string(), "brand new");
     if (xattr_supported) {
       CHECK(setxattr((src / "etc/hosts").c_str(), "user.orp", "v2", 2, 0) == 0);
     }
 
     auto r3 = createHardlinkTree(src.string(), snap3.string(), snap2.string(), matcher, 4);
-    CHECK(r3.changed == (xattr_supported ? 3 : 2));
-    CHECK(readFile((snap3 / "home/alice/docs/note.txt").string()) == "updated content");
-    CHECK(readFile((snap2 / "home/alice/docs/note.txt").string()) == "keep me");
+    CHECK(r3.changed == 2);
     CHECK(readFile((snap3 / "etc/newfile").string()) == "brand new");
     if (xattr_supported) {
       char buf2[16]{}, buf3[16]{};
@@ -298,6 +297,90 @@ int main() {
       resetSnapCancel();
     }
 
+    fs::remove_all(base);
+  }
+
+
+  {
+    auto base = fs::temp_directory_path() / ("orp-ctime-" + std::to_string(getpid()));
+    fs::remove_all(base);
+    auto src = base / "src";
+    auto snap1 = base / "snap1";
+    auto snap2 = base / "snap2";
+    fs::create_directories(src / "var/lib/data");
+    atomicWrite((src / "var/lib/data/obj").string(), "same-content");
+    ExcludeMatcher matcher(defaultExcludes());
+    auto r1 = createHardlinkTree(src.string(), snap1.string(), "", matcher, 2);
+    CHECK(r1.changed == 1);
+
+    std::string tmp = (src / "var/lib/data/obj.hl").string();
+    CHECK(link((src / "var/lib/data/obj").c_str(), tmp.c_str()) == 0);
+    CHECK(unlink(tmp.c_str()) == 0);
+
+    auto r2 = createHardlinkTree(src.string(), snap2.string(), snap1.string(), matcher, 2);
+    CHECK(r2.changed == 0);
+    CHECK(r2.files_linked == r2.files_total);
+    struct stat a{}, b{};
+    CHECK(lstat((snap1 / "var/lib/data/obj").c_str(), &a) == 0);
+    CHECK(lstat((snap2 / "var/lib/data/obj").c_str(), &b) == 0);
+    CHECK(a.st_ino == b.st_ino);
+    fs::remove_all(base);
+  }
+
+  {
+    ExcludeMatcher m({
+      "/var/cache/*",
+      "/usr/share/doc/**",
+      "*.tmp",
+      "/opt/nested/a/b",
+      "keep/me",
+    });
+    const char* paths[] = {
+      "/var", "/var/cache", "/var/cache/x", "/var/lib", "/var/lib/cache",
+      "/usr", "/usr/share", "/usr/share/doc", "/usr/share/doc/pkg/readme",
+      "/tmp/a.tmp", "/opt/nested/a/b", "/opt/nested/a/b/c", "/keep/me", "/other/keep/me",
+      "/home", "/root",
+    };
+    for (const char* p : paths) {
+      for (bool is_dir : {false, true}) {
+        auto scope = m.scopeForDir(p);
+        CHECK(m.isExcluded(p, is_dir) == m.isExcluded(p, is_dir, scope));
+      }
+    }
+    CHECK(m.isExcluded("/var/cache/x", false));
+    CHECK(m.isExcluded("/usr/share/doc/pkg/readme", false));
+    CHECK(m.isExcluded("/tmp/a.tmp", false));
+    CHECK(m.isExcluded("/opt/nested/a/b", true));
+    CHECK(!m.isExcluded("/var/lib", true));
+  }
+
+
+  {
+    auto base = fs::temp_directory_path() / ("orp-prune-" + std::to_string(getpid()));
+    fs::remove_all(base);
+    auto src = base / "src";
+    auto dst = base / "dst";
+    fs::create_directories(src / "var/cache/pkg");
+    fs::create_directories(src / "var/lib/keep");
+    fs::create_directories(src / "usr/share/doc/pkg");
+    fs::create_directories(src / "opt/nested/a/b");
+    fs::create_directories(src / "etc");
+    atomicWrite((src / "var/cache/pkg/a").string(), "x");
+    atomicWrite((src / "var/lib/keep/b").string(), "keep");
+    atomicWrite((src / "usr/share/doc/pkg/readme").string(), "doc");
+    atomicWrite((src / "opt/nested/a/b/c").string(), "nested");
+    atomicWrite((src / "etc/skip.tmp").string(), "tmp");
+    atomicWrite((src / "etc/hosts").string(), "hosts");
+    ExcludeMatcher m({"/var/cache/*", "/usr/share/doc/**", "*.tmp", "/opt/nested/a/b"});
+    createHardlinkTree(src.string(), dst.string(), "", m, 2);
+    CHECK(isDir((dst / "var/cache").string()));
+    CHECK(!pathExists((dst / "var/cache/pkg").string()));
+    CHECK(pathExists((dst / "var/lib/keep/b").string()));
+    CHECK(isDir((dst / "usr/share/doc").string()));
+    CHECK(!pathExists((dst / "usr/share/doc/pkg").string()));
+    CHECK(!pathExists((dst / "opt/nested/a/b").string()));
+    CHECK(!pathExists((dst / "etc/skip.tmp").string()));
+    CHECK(pathExists((dst / "etc/hosts").string()));
     fs::remove_all(base);
   }
 

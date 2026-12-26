@@ -20,9 +20,8 @@ std::vector<std::string> defaultExcludes() {
     "/var/lib/root-protection/snaps/**",
     "/var/lib/root-protection/backups",
     "/var/lib/root-protection/backups/**",
-    "/home/*/.cache", "/home/*/.cache/**",
-    "/home/*/.local/share/Trash", "/home/*/.local/share/Trash/**",
-    "/root/.cache", "/root/.cache/**",
+    "/home/*",
+    "/root/*",
   };
 }
 
