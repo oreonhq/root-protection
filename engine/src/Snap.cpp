@@ -15,19 +15,42 @@
 #include <set>
 #include <map>
 #include <cctype>
+#include <cerrno>
+#include <chrono>
+#include <csignal>
+#include <thread>
 
 namespace fs = std::filesystem;
 namespace orp {
 
-EngineLock::EngineLock(const std::string& store) {
+EngineLock::EngineLock(const std::string& store, int lock_timeout_sec, pid_t watch_pid) {
   ensureDir(store);
   std::string lock = store + "/.engine.lock";
   fd_ = open(lock.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
   if (fd_ < 0) throw Error("cannot open engine lock");
-  if (flock(fd_, LOCK_EX) != 0) {
+  auto give_up = [&]() {
     close(fd_);
     fd_ = -1;
-    throw Error("cannot lock snapshot engine");
+  };
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(lock_timeout_sec > 0 ? lock_timeout_sec : 0);
+  while (true) {
+    if (flock(fd_, LOCK_EX | LOCK_NB) == 0) return;
+    int err = errno;
+    if (err != EINTR && err != EWOULDBLOCK && err != EAGAIN) {
+      give_up();
+      throw Error("cannot lock snapshot engine");
+    }
+    if (isSnapCancelled() || (watch_pid > 1 && kill(watch_pid, 0) != 0 && errno == ESRCH)) {
+      give_up();
+      requestSnapCancel();
+      throw Error("snapshot cancelled");
+    }
+    if (err != EINTR && (lock_timeout_sec == 0 ||
+        (lock_timeout_sec > 0 && std::chrono::steady_clock::now() >= deadline))) {
+      give_up();
+      throw SkipError("snapshot engine busy");
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(75));
   }
 }
 
@@ -167,7 +190,7 @@ static void removeSnapDir(const std::string& store, int id) {
 }
 
 static FastSnapResult createTreeHardlink(
-    const Config& cfg, const std::string& store, int number, int link_from) {
+    const Config& cfg, const std::string& store, int number, int link_from, pid_t watch_pid) {
   std::string dest_root = store + "/" + std::to_string(number);
   std::string dest_fs = dest_root + "/fs";
   std::string partial = store + "/.partial-" + std::to_string(number);
@@ -183,7 +206,7 @@ static FastSnapResult createTreeHardlink(
   ExcludeMatcher matcher(buildExcludePatterns(cfg, store));
   FastSnapResult res;
   try {
-    res = createHardlinkTree("/", partial + "/fs", prev, matcher);
+    res = createHardlinkTree("/", partial + "/fs", prev, matcher, 0, nullptr, watch_pid);
   } catch (...) {
     std::error_code ec;
     fs::remove_all(partial, ec);
@@ -199,7 +222,10 @@ int createSnapshot(Config& cfg, const std::string& reason,
                    const std::string& type,
                    int pre_number,
                    bool important,
-                   bool sync_boot) {
+                   bool sync_boot,
+                   int lock_timeout_sec,
+                   bool require_baseline,
+                   pid_t watch_pid) {
   auto layout = detectLayout();
   if (!layout.ok()) {
     std::string msg = "layout not ok: ";
@@ -221,9 +247,12 @@ int createSnapshot(Config& cfg, const std::string& reason,
   int64_t size_unique = 0;
   std::string engine = "hardlink";
   {
-    EngineLock lock(store);
-    number = nextNumber(store);
+    EngineLock lock(store, lock_timeout_sec, watch_pid);
     auto nums = listNumbers(store);
+    if (!layout.btrfs && require_baseline && nums.empty()) {
+      throw SkipError("no baseline snapshot yet");
+    }
+    number = nums.empty() ? 1 : nums.back() + 1;
     int link_from = 0;
     if (type == "post" && pre_number > 0) link_from = pre_number;
     else if (!nums.empty()) link_from = nums.back();
@@ -244,7 +273,7 @@ int createSnapshot(Config& cfg, const std::string& reason,
       }
     }
     if (!used_btrfs) {
-      auto res = createTreeHardlink(cfg, store, number, link_from);
+      auto res = createTreeHardlink(cfg, store, number, link_from, watch_pid);
       changed = res.changed;
       size_logical = res.size_logical;
       size_unique = res.size_unique;

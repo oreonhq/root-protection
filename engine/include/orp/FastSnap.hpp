@@ -1,6 +1,8 @@
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <string>
+#include <sys/types.h>
 #include <vector>
 
 namespace orp {
@@ -15,6 +17,10 @@ struct FastSnapResult {
   int64_t symlinks_created = 0;
   int64_t specials_created = 0;
 };
+
+void requestSnapCancel();
+void resetSnapCancel();
+bool isSnapCancelled();
 
 class ExcludeMatcher {
 public:
@@ -41,6 +47,8 @@ FastSnapResult createHardlinkTree(
     const std::string& dst_root,
     const std::string& prev_root,
     const ExcludeMatcher& excludes,
-    int num_threads = 0);
+    int num_threads = 0,
+    const std::atomic<bool>* cancel = nullptr,
+    pid_t watch_pid = 0);
 
 }
