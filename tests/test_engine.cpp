@@ -1,7 +1,9 @@
 #include "orp/Json.hpp"
 #include "orp/Config.hpp"
 #include "orp/FastSnap.hpp"
+#include "orp/Snap.hpp"
 #include "orp/Util.hpp"
+#include <atomic>
 #include <cassert>
 #include <cstring>
 #include <iostream>
@@ -11,6 +13,9 @@
 #include <sys/stat.h>
 #include <sys/xattr.h>
 #include <unistd.h>
+#include <chrono>
+#include <thread>
+#include <sys/wait.h>
 
 namespace fs = std::filesystem;
 
@@ -67,6 +72,13 @@ int main() {
     CHECK(m.isExcluded("/home/alice/.cache/foo", false));
     CHECK(!m.isExcluded("/home/alice/docs", true));
     CHECK(!m.isExcluded("/etc/hosts", false));
+    CHECK(m.isExcluded("/swapfile", false));
+    CHECK(m.isExcluded("/var/log/journal/abc", false));
+    CHECK(m.isExcluded("/var/lib/libvirt/images/vm.qcow2", false));
+    CHECK(m.isExcluded("/var/lib/containers/overlay", true));
+    CHECK(m.isExcluded("/var/lib/docker/overlay2", true));
+    CHECK(m.isExcluded("/home/alice/.local/share/Trash", true));
+    CHECK(m.isExcluded("/home/alice/.local/share/Trash/file", false));
   }
 
   {
@@ -154,6 +166,136 @@ int main() {
       char buf2[16]{}, buf3[16]{};
       CHECK(getxattr((snap2 / "etc/hosts").c_str(), "user.orp", buf2, sizeof(buf2)) == 2 && std::memcmp(buf2, "v1", 2) == 0);
       CHECK(getxattr((snap3 / "etc/hosts").c_str(), "user.orp", buf3, sizeof(buf3)) == 2 && std::memcmp(buf3, "v2", 2) == 0);
+    }
+
+    fs::remove_all(base);
+  }
+
+  {
+    auto base = fs::temp_directory_path() / ("orp-cancel-" + std::to_string(getpid()));
+    fs::remove_all(base);
+    auto src = base / "src";
+    auto dst1 = base / "dst1";
+    auto dst2 = base / "dst2";
+    auto dst3 = base / "dst3";
+    fs::create_directories(src / "data");
+    std::string big(5 * 1024 * 1024, 'A');
+    big[0] = 'X';
+    big[big.size() - 1] = 'Z';
+    atomicWrite((src / "data/big.bin").string(), big);
+
+    ExcludeMatcher matcher(defaultExcludes());
+    auto rb = createHardlinkTree(src.string(), dst1.string(), "", matcher, 2);
+    CHECK(rb.changed == 1);
+    CHECK(readFile((dst1 / "data/big.bin").string()) == big);
+
+    auto rb2 = createHardlinkTree(src.string(), dst2.string(), dst1.string(), matcher, 2);
+    CHECK(rb2.changed == 0);
+    CHECK(rb2.files_linked == 1);
+
+    std::atomic<bool> cancel_flag{true};
+    bool threw_cancel = false;
+    try {
+      createHardlinkTree(src.string(), dst3.string(), "", matcher, 2, &cancel_flag);
+    } catch (const Error& e) {
+      threw_cancel = std::string(e.what()).find("cancelled") != std::string::npos;
+    }
+    CHECK(threw_cancel);
+
+    requestSnapCancel();
+    CHECK(isSnapCancelled());
+    bool threw_global = false;
+    try {
+      createHardlinkTree(src.string(), dst3.string(), "", matcher, 2);
+    } catch (const Error& e) {
+      threw_global = std::string(e.what()).find("cancelled") != std::string::npos;
+    }
+    CHECK(threw_global);
+    resetSnapCancel();
+    CHECK(!isSnapCancelled());
+
+    auto lockdir = (base / "lockstore").string();
+    {
+      EngineLock l1(lockdir, -1);
+      bool threw_busy = false;
+      try {
+        EngineLock l2(lockdir, 0);
+      } catch (const SkipError&) {
+        threw_busy = true;
+      }
+      CHECK(threw_busy);
+
+      threw_busy = false;
+      auto t0 = std::chrono::steady_clock::now();
+      try {
+        EngineLock l2(lockdir, 1);
+      } catch (const SkipError& e) {
+        threw_busy = std::string(e.what()).find("busy") != std::string::npos;
+      }
+      auto waited = std::chrono::steady_clock::now() - t0;
+      CHECK(threw_busy);
+      CHECK(waited >= std::chrono::milliseconds(900));
+      CHECK(waited < std::chrono::seconds(5));
+    }
+
+    {
+      std::atomic<bool> held{false};
+      std::thread holder([&] {
+        EngineLock l1(lockdir, -1);
+        held = true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+      });
+      while (!held.load()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      bool acquired = false;
+      auto t0 = std::chrono::steady_clock::now();
+      try {
+        EngineLock l2(lockdir, 10);
+        acquired = true;
+      } catch (const Error&) {
+      }
+      auto waited = std::chrono::steady_clock::now() - t0;
+      holder.join();
+      CHECK(acquired);
+      CHECK(waited >= std::chrono::milliseconds(200));
+      CHECK(waited < std::chrono::seconds(5));
+    }
+
+    {
+      EngineLock l1(lockdir, -1);
+      std::thread canceller([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        requestSnapCancel();
+      });
+      bool threw_cancel = false;
+      auto t0 = std::chrono::steady_clock::now();
+      try {
+        EngineLock l2(lockdir, 10);
+      } catch (const Error& e) {
+        threw_cancel = std::string(e.what()).find("cancelled") != std::string::npos;
+      }
+      auto waited = std::chrono::steady_clock::now() - t0;
+      canceller.join();
+      CHECK(threw_cancel);
+      CHECK(isSnapCancelled());
+      CHECK(waited < std::chrono::seconds(5));
+      resetSnapCancel();
+    }
+
+    {
+      EngineLock l1(lockdir, -1);
+      pid_t dead = fork();
+      if (dead == 0) _exit(0);
+      CHECK(dead > 1);
+      int st = 0;
+      waitpid(dead, &st, 0);
+      bool threw_cancel = false;
+      try {
+        EngineLock l2(lockdir, 10, dead);
+      } catch (const Error& e) {
+        threw_cancel = std::string(e.what()).find("cancelled") != std::string::npos;
+      }
+      CHECK(threw_cancel);
+      resetSnapCancel();
     }
 
     fs::remove_all(base);

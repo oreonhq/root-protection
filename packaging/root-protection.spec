@@ -84,7 +84,12 @@ systemctl enable root-protection-initramfs.service >/dev/null 2>&1 || true
 systemctl start --no-block root-protection-initramfs.service >/dev/null 2>&1 || true
 if [ -x /usr/bin/root-protection ]; then
   /usr/bin/root-protection set general.enabled=true >/dev/null 2>&1 || true
-  /usr/bin/root-protection enable >/dev/null 2>&1 || true
+  if command -v systemd-run >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    systemd-run --no-block --collect -p Nice=10 -p IOSchedulingClass=best-effort -p IOSchedulingPriority=7 \
+      /usr/bin/root-protection enable >/dev/null 2>&1 || true
+  else
+    /usr/bin/root-protection enable >/dev/null 2>&1 || true
+  fi
 fi
 if [ -x /usr/libexec/root-protection/fix-grub-layout ]; then
   /usr/libexec/root-protection/fix-grub-layout >/dev/null 2>&1 || true

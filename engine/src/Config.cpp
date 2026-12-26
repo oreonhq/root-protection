@@ -10,12 +10,18 @@ std::vector<std::string> defaultExcludes() {
   return {
     "/dev/*", "/proc/*", "/sys/*", "/run/*", "/tmp/*",
     "/mnt/*", "/media/*", "/lost+found",
+    "/swapfile",
     "/var/tmp/*", "/var/cache/*",
+    "/var/log/journal/*",
+    "/var/lib/libvirt/images/*",
+    "/var/lib/containers/*",
+    "/var/lib/docker/*",
     "/var/lib/root-protection/snaps",
     "/var/lib/root-protection/snaps/**",
     "/var/lib/root-protection/backups",
     "/var/lib/root-protection/backups/**",
     "/home/*/.cache", "/home/*/.cache/**",
+    "/home/*/.local/share/Trash", "/home/*/.local/share/Trash/**",
     "/root/.cache", "/root/.cache/**",
   };
 }

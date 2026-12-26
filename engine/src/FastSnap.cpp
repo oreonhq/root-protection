@@ -3,13 +3,17 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <condition_variable>
+#include <csignal>
 #include <cstring>
 #include <deque>
 #include <dirent.h>
 #include <fcntl.h>
 #include <mutex>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/xattr.h>
 #include <thread>
@@ -19,6 +23,30 @@
 namespace orp {
 
 namespace {
+
+volatile sig_atomic_t g_snap_cancel = 0;
+
+constexpr off_t kCopyChunkBytes = 4 * 1024 * 1024;
+constexpr off_t kFadviseThreshold = 64 * 1024;
+
+void lowerWorkerPriority() {
+  int cur = getpriority(PRIO_PROCESS, 0);
+  if (cur < 10) {
+    setpriority(PRIO_PROCESS, 0, 10);
+  }
+#ifdef SYS_ioprio_set
+  constexpr int kIoprioWhoProcess = 1;
+  constexpr int kIoprioClassBe = 2;
+  constexpr int kIoprioVal = (kIoprioClassBe << 13) | 7;
+  syscall(SYS_ioprio_set, kIoprioWhoProcess, 0, kIoprioVal);
+#endif
+}
+
+bool pidExited(pid_t pid) {
+  if (pid <= 1) return false;
+  if (kill(pid, 0) == 0) return false;
+  return errno == ESRCH;
+}
 
 bool globMatchImpl(const char* pat, const char* str) {
   while (*pat) {
@@ -101,20 +129,33 @@ void copyXattrsFd(int in_fd, int out_fd, std::vector<char>& list_buf, std::vecto
   }
 }
 
-void copyFileContents(int in_fd, int out_fd, off_t size, std::vector<char>& io_buf) {
+template <typename CancelFn>
+void copyFileContents(int in_fd, int out_fd, off_t size, std::vector<char>& io_buf, CancelFn&& is_cancelled) {
   if (size <= 0) return;
+  if (size >= kFadviseThreshold) {
+    posix_fadvise(in_fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+  }
   off_t remaining = size;
+  off_t written_total = 0;
   bool use_cfr = true;
   while (remaining > 0) {
+    if (is_cancelled()) throw Error("snapshot cancelled");
     if (use_cfr) {
-      size_t chunk = static_cast<size_t>(std::min<off_t>(remaining, 1 << 30));
+      size_t chunk = static_cast<size_t>(std::min<off_t>(remaining, kCopyChunkBytes));
       ssize_t n = copy_file_range(in_fd, nullptr, out_fd, nullptr, chunk, 0);
       if (n > 0) {
+        if (size >= kCopyChunkBytes) {
+          sync_file_range(out_fd, written_total, n, SYNC_FILE_RANGE_WRITE);
+        }
+        written_total += n;
         remaining -= n;
         continue;
       }
       if (n == 0) break;
-      if (errno == EINTR) continue;
+      if (errno == EINTR) {
+        if (is_cancelled()) throw Error("snapshot cancelled");
+        continue;
+      }
       if (errno == EXDEV || errno == ENOSYS || errno == EOPNOTSUPP || errno == EINVAL) {
         use_cfr = false;
       } else {
@@ -123,20 +164,35 @@ void copyFileContents(int in_fd, int out_fd, off_t size, std::vector<char>& io_b
     }
     ssize_t r = read(in_fd, io_buf.data(), io_buf.size());
     if (r < 0) {
-      if (errno == EINTR) continue;
+      if (errno == EINTR) {
+        if (is_cancelled()) throw Error("snapshot cancelled");
+        continue;
+      }
       throw Error(std::string("read failed: ") + std::strerror(errno));
     }
     if (r == 0) break;
     ssize_t off = 0;
     while (off < r) {
+      if (is_cancelled()) throw Error("snapshot cancelled");
       ssize_t w = write(out_fd, io_buf.data() + off, static_cast<size_t>(r - off));
       if (w < 0) {
-        if (errno == EINTR) continue;
+        if (errno == EINTR) {
+          if (is_cancelled()) throw Error("snapshot cancelled");
+          continue;
+        }
         throw Error(std::string("write failed: ") + std::strerror(errno));
       }
       off += w;
     }
+    if (size >= kCopyChunkBytes && (written_total / kCopyChunkBytes) != ((written_total + r) / kCopyChunkBytes)) {
+      sync_file_range(out_fd, 0, written_total + r, SYNC_FILE_RANGE_WRITE);
+    }
+    written_total += r;
     remaining -= r;
+  }
+  if (size >= kFadviseThreshold) {
+    posix_fadvise(in_fd, 0, 0, POSIX_FADV_DONTNEED);
+    posix_fadvise(out_fd, 0, 0, POSIX_FADV_DONTNEED);
   }
 }
 
@@ -145,6 +201,18 @@ std::string stripTrailingSlashes(std::string p) {
   return p;
 }
 
+}
+
+void requestSnapCancel() {
+  g_snap_cancel = 1;
+}
+
+void resetSnapCancel() {
+  g_snap_cancel = 0;
+}
+
+bool isSnapCancelled() {
+  return g_snap_cancel != 0;
 }
 
 ExcludeMatcher::ExcludeMatcher(const std::vector<std::string>& patterns) {
@@ -220,10 +288,21 @@ FastSnapResult createHardlinkTree(
     const std::string& dst_root_in,
     const std::string& prev_root_in,
     const ExcludeMatcher& excludes,
-    int num_threads) {
+    int num_threads,
+    const std::atomic<bool>* cancel,
+    pid_t watch_pid) {
   std::string src_root = stripTrailingSlashes(src_root_in);
   std::string dst_root = stripTrailingSlashes(dst_root_in);
   std::string prev_root = prev_root_in.empty() ? "" : stripTrailingSlashes(prev_root_in);
+
+  auto isCancelled = [&]() -> bool {
+    if (isSnapCancelled()) return true;
+    if (cancel && cancel->load(std::memory_order_acquire)) return true;
+    if (watch_pid > 1 && pidExited(watch_pid)) return true;
+    return false;
+  };
+
+  if (isCancelled()) throw Error("snapshot cancelled");
 
   struct stat root_st{};
   if (lstat(src_root.c_str(), &root_st) != 0) {
@@ -233,9 +312,14 @@ FastSnapResult createHardlinkTree(
 
   ensureDir(dst_root, 0755);
 
+  bool has_prev_root = !prev_root.empty() && isDir(prev_root);
   if (num_threads <= 0) {
-    unsigned hw = std::thread::hardware_concurrency();
-    num_threads = static_cast<int>(std::clamp<unsigned>(hw ? hw : 4, 2, 8));
+    if (has_prev_root) {
+      unsigned hw = std::thread::hardware_concurrency();
+      num_threads = static_cast<int>(std::clamp<unsigned>(hw ? hw : 4, 2, 4));
+    } else {
+      num_threads = 2;
+    }
   }
 
   struct DirTask {
@@ -263,7 +347,7 @@ FastSnapResult createHardlinkTree(
   std::atomic<int64_t> symlinks_created{0};
   std::atomic<int64_t> specials_created{0};
 
-  queue.push_back({"", !prev_root.empty() && isDir(prev_root)});
+  queue.push_back({"", has_prev_root});
 
   auto joinPath = [](const std::string& base, const std::string& rel) -> std::string {
     if (rel.empty()) return base;
@@ -278,7 +362,18 @@ FastSnapResult createHardlinkTree(
     q_cv.notify_all();
   };
 
+  auto checkAbort = [&]() -> bool {
+    if (aborted.load(std::memory_order_acquire)) return true;
+    if (isCancelled()) {
+      fail("snapshot cancelled");
+      return true;
+    }
+    return false;
+  };
+
   auto worker = [&]() {
+    lowerWorkerPriority();
+
     std::vector<char> io_buf(256 * 1024);
     std::vector<char> xattr_list(4096);
     std::vector<char> xattr_val(4096);
@@ -288,11 +383,15 @@ FastSnapResult createHardlinkTree(
       DirTask task;
       {
         std::unique_lock<std::mutex> lk(q_mtx);
-        q_cv.wait(lk, [&]() {
-          return !queue.empty() || active_tasks.load(std::memory_order_acquire) == 0 ||
-                 aborted.load(std::memory_order_acquire);
-        });
-        if (aborted.load(std::memory_order_acquire)) return;
+        while (queue.empty() && active_tasks.load(std::memory_order_acquire) > 0 &&
+               !aborted.load(std::memory_order_acquire)) {
+          if (isCancelled()) {
+            fail("snapshot cancelled");
+            return;
+          }
+          q_cv.wait_for(lk, std::chrono::milliseconds(50));
+        }
+        if (checkAbort()) return;
         if (queue.empty()) {
           if (active_tasks.load(std::memory_order_acquire) == 0) return;
           continue;
@@ -302,6 +401,11 @@ FastSnapResult createHardlinkTree(
       }
 
       try {
+        if (checkAbort()) {
+          if (active_tasks.fetch_sub(1, std::memory_order_acq_rel) == 1) q_cv.notify_all();
+          return;
+        }
+
         std::string src_dir = joinPath(src_root, task.rel);
         std::string dst_dir = joinPath(dst_root, task.rel);
         std::string prev_dir = task.has_prev ? joinPath(prev_root, task.rel) : "";
@@ -348,7 +452,10 @@ FastSnapResult createHardlinkTree(
 
         std::vector<DirTask> subdirs;
         struct dirent* ent = nullptr;
+        int entry_count = 0;
         while (!aborted.load(std::memory_order_acquire) && (ent = readdir(d)) != nullptr) {
+          if ((++entry_count & 63) == 0 && checkAbort()) break;
+
           const char* name = ent->d_name;
           if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) {
             continue;
@@ -436,6 +543,7 @@ FastSnapResult createHardlinkTree(
             }
 
             if (!linked) {
+              if (checkAbort()) break;
               int in_fd = openat(dir_fd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
               if (in_fd < 0) {
                 if (errno == ENOENT) continue;
@@ -449,7 +557,7 @@ FastSnapResult createHardlinkTree(
                 break;
               }
               try {
-                copyFileContents(in_fd, out_fd, st.st_size, io_buf);
+                copyFileContents(in_fd, out_fd, st.st_size, io_buf, checkAbort);
                 fchown(out_fd, st.st_uid, st.st_gid);
                 fchmod(out_fd, st.st_mode & 07777);
                 copyXattrsFd(in_fd, out_fd, xattr_list, xattr_val);

@@ -5,10 +5,13 @@
 #include "orp/Guard.hpp"
 #include "orp/Health.hpp"
 #include "orp/Service.hpp"
+#include "orp/FastSnap.hpp"
 #include "orp/Snap.hpp"
 #include "orp/Util.hpp"
+#include <csignal>
 #include <iostream>
 #include <cstring>
+#include <sys/prctl.h>
 
 using namespace orp;
 
@@ -49,7 +52,23 @@ static int argId(int argc, char** argv, int start = 2) {
   return std::stoi(argv[start]);
 }
 
+static void onCancelSignal(int) {
+  orp::requestSnapCancel();
+}
+
+static void installSignalHandlers() {
+  struct sigaction sa{};
+  sa.sa_handler = onCancelSignal;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = 0;
+  sigaction(SIGINT, &sa, nullptr);
+  sigaction(SIGTERM, &sa, nullptr);
+  sigaction(SIGHUP, &sa, nullptr);
+  signal(SIGPIPE, SIG_IGN);
+}
+
 int main(int argc, char** argv) {
+  installSignalHandlers();
   if (argc < 2) { usage(); return 2; }
   std::string cmd = argv[1];
   try {
@@ -150,6 +169,9 @@ int main(int argc, char** argv) {
       bool important = false;
       bool sync_boot = true;
       bool force = false;
+      int lock_timeout_sec = -1;
+      bool require_baseline = false;
+      pid_t watch_pid = 0;
       if (cmd == "snapshot-daily") { reason = "timer"; desc = "daily"; }
       else if (cmd == "snapshot-weekly") { reason = "timer"; desc = "weekly"; important = true; }
       else if (cmd == "snap" && argc >= 3 && argv[2][0] != '-') {
@@ -164,13 +186,21 @@ int main(int argc, char** argv) {
         else if (a == "--important") important = true;
         else if (a == "--no-boot") sync_boot = false;
         else if (a == "--force") force = true;
+        else if (a == "--no-wait") lock_timeout_sec = 0;
+        else if (a == "--lock-timeout" && i + 1 < argc) lock_timeout_sec = std::stoi(argv[++i]);
+        else if (a == "--require-baseline") require_baseline = true;
+        else if (a == "--watch-pid" && i + 1 < argc) watch_pid = static_cast<pid_t>(std::stoi(argv[++i]));
         else if (a == "--cleanup" && i + 1 < argc) { (void)argv[++i]; }
         else if (a == "--timeline") {}
+      }
+      if (watch_pid > 1) {
+        prctl(PR_SET_PDEATHSIG, SIGTERM);
       }
       if (cmd == "create" && desc.find("dnf") != std::string::npos) reason = "dnf";
       if (!cfg.enabled && !force && cmd == "create") throw Error("disabled");
       if (!cfg.enabled && force) { }
-      int n = createSnapshot(cfg, reason, desc.empty() ? reason : desc, type, pre, important, sync_boot);
+      int n = createSnapshot(cfg, reason, desc.empty() ? reason : desc, type, pre, important, sync_boot,
+                             lock_timeout_sec, require_baseline, watch_pid);
       std::cout << "created snapshot #" << n << "\n";
       return 0;
     }
@@ -296,8 +326,11 @@ int main(int argc, char** argv) {
 
     usage();
     return 2;
+  } catch (const SkipError& e) {
+    std::cerr << "skipped: " << e.what() << "\n";
+    return 75;
   } catch (const std::exception& e) {
     std::cerr << "error: " << e.what() << "\n";
-    return 1;
+    return isSnapCancelled() ? 130 : 1;
   }
 }

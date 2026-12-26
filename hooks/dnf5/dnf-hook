@@ -41,7 +41,6 @@ enabled() {
   [[ -x "$BIN" && -f "$CONF" ]] || return 1
   is_true "$(conf_get general enabled false)" || return 1
   is_true "$(conf_get dnf pre_post_snapshots true)" || return 1
-  command -v rsync >/dev/null 2>&1 || { log "rsync missing, no dnf snapshot"; return 1; }
   return 0
 }
 
@@ -56,8 +55,21 @@ refuse_if_crit() {
 }
 
 create_snap() {
-  local out rc=0 num
-  out=$("$BIN" create "$@" --force --no-boot 2>&1) || rc=$?
+  local tmp rc=0 num out child=""
+  mkdir -p "$STATE_DIR" 2>/dev/null || true
+  tmp=$(mktemp "$STATE_DIR/dnf-snap.XXXXXX" 2>/dev/null) || return 1
+  trap '[[ -n "$child" ]] && kill -TERM "$child" 2>/dev/null || true; [[ -n "$child" ]] && wait "$child" 2>/dev/null || true; rm -f "$tmp"; exit 130' INT TERM HUP
+  "$BIN" create "$@" --force --no-boot --require-baseline --lock-timeout 15 >"$tmp" 2>&1 &
+  child=$!
+  wait "$child" || rc=$?
+  child=""
+  trap - INT TERM HUP
+  out=$(cat "$tmp" 2>/dev/null)
+  rm -f "$tmp"
+  if [[ "$rc" -eq 75 ]]; then
+    say "$(printf '%s' "$out" | tail -n 1)"
+    return 2
+  fi
   num=$(printf '%s\n' "$out" | sed -n 's/^created snapshot #\([0-9][0-9]*\)$/\1/p' | tail -n 1)
   if [[ "$rc" -ne 0 || -z "$num" ]]; then
     say "snapshot failed (rc=$rc): $(printf '%s' "$out" | tail -n 3 | tr '\n' ' ')"
@@ -83,7 +95,7 @@ case "$phase" in
     find "$STATE_DIR" -maxdepth 1 -name 'dnf-pre-*' -mmin +1440 -delete 2>/dev/null || true
     rm -f "$PRE_FILE"
     refuse_if_crit || exit 0
-    num=$(create_snap -d "dnf pre" --type pre) || exit 0
+    num=$(create_snap -d "dnf pre" --type pre --watch-pid "$dnf_pid") || exit 0
     echo "$num" >"$PRE_FILE" 2>/dev/null || true
     say "pre-transaction snapshot #$num"
     sync_boot
@@ -92,15 +104,11 @@ case "$phase" in
     pre=""
     [[ -f "$PRE_FILE" ]] && pre=$(tr -dc '0-9' <"$PRE_FILE" 2>/dev/null)
     rm -f "$PRE_FILE"
+    [[ -n "$pre" ]] || exit 0
     enabled || exit 0
     refuse_if_crit || exit 0
-    if [[ -n "$pre" ]]; then
-      post=$(create_snap -d "dnf post" --type post --pre-number "$pre") || exit 0
-      say "post-transaction snapshot #$post (pre #$pre)"
-    else
-      post=$(create_snap -d "dnf post") || exit 0
-      say "post-transaction snapshot #$post"
-    fi
+    post=$(create_snap -d "dnf post" --type post --pre-number "$pre") || exit 0
+    say "post-transaction snapshot #$post (pre #$pre)"
     sync_boot
     ;;
   *)
