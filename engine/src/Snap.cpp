@@ -190,7 +190,8 @@ static void removeSnapDir(const std::string& store, int id) {
 }
 
 static FastSnapResult createTreeHardlink(
-    const Config& cfg, const std::string& store, int number, int link_from, pid_t watch_pid) {
+    const Config& cfg, const std::string& store, int number, int link_from, pid_t watch_pid,
+    bool low_priority) {
   std::string dest_root = store + "/" + std::to_string(number);
   std::string dest_fs = dest_root + "/fs";
   std::string partial = store + "/.partial-" + std::to_string(number);
@@ -206,7 +207,10 @@ static FastSnapResult createTreeHardlink(
   ExcludeMatcher matcher(buildExcludePatterns(cfg, store));
   FastSnapResult res;
   try {
-    res = createHardlinkTree("/", partial + "/fs", prev, matcher, 0, nullptr, watch_pid);
+    FastSnapOptions opt;
+    opt.watch_pid = watch_pid;
+    opt.low_priority = low_priority;
+    res = createHardlinkTree("/", partial + "/fs", prev, matcher, opt);
   } catch (...) {
     std::error_code ec;
     fs::remove_all(partial, ec);
@@ -273,7 +277,8 @@ int createSnapshot(Config& cfg, const std::string& reason,
       }
     }
     if (!used_btrfs) {
-      auto res = createTreeHardlink(cfg, store, number, link_from, watch_pid);
+      bool low_priority = link_from == 0 || reason == "timer";
+      auto res = createTreeHardlink(cfg, store, number, link_from, watch_pid, low_priority);
       changed = res.changed;
       size_logical = res.size_logical;
       size_unique = res.size_unique;
